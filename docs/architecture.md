@@ -35,7 +35,7 @@ The compiler you run is `bastioc1`, written in Bastio (`stage1/`). `bastioc0`, i
 | Types and linearity | `check.bastio` | `check.rs` | Ownership is tracked per place (`x`, `x.f`, `x.f.g`) |
 | Proof obligations | `verify.bastio` | `verify.rs`, `smt.rs` | Turns each function into SMT-LIB commands; no solver needed yet |
 | Solving | `solve.bastio` | `verify.rs` | Runs Z3 on several functions at once and reports the first failure with its counterexample |
-| C backend | `codegen.bastio`, `cprelude.bastio` | `codegen.rs` | The runtime preludes for hosted, kernel and user targets are text in `cprelude.bastio` |
+| C backend | `codegen.bastio`, `cprelude.bastio` | `codegen.rs` | The runtime preludes for hosted, kernel and user targets are text in `cprelude.bastio`; `lepat.bastio` recognises the little-endian loads and stores of `core/endian.bastio` for this backend and the IR |
 | Native backend | `x86.bastio` | `x86.rs` | One pass over the checked tree to assembly, then a peephole pass |
 | IR (not the default path yet) | `ir.bastio`, `iropt*.bastio`, `irra.bastio`, `irx86.bastio`, `irarm64.bastio` | | See [ir.md](ir.md) |
 | Driver | `bastioc1.bastio` | `main.rs` | Options, the order of the phases, error output |

@@ -15,6 +15,7 @@
 import "check.bastio";
 import "files.bastio";
 import "cprelude.bastio";
+import "lepat.bastio";
 
 /// A piece of text: `pool[s .. s + n]`.
 struct CgSp { s: u64, n: u64 }
@@ -2782,7 +2783,14 @@ fn cg_proto(g: &mut Cg, m: &mut Mono, p: &Parser, x: u64) {
     let pt = conv(&mut m, p, qn.a, x, q);
     if kind_t(m, pt) == TY_MUTREF {
       cg_cty(&mut g, m, p, inner_t(m, pt));
-      cg_t(&mut g, " *v_");
+      if g.refs {
+        // The borrow rules: nothing else reaches the pointee during the
+        // call. C must be told, or it reloads a Bytes' data pointer after
+        // every byte stored (a char may alias anything).
+        cg_t(&mut g, " *restrict v_");
+      } else {
+        cg_t(&mut g, " *v_");
+      }
     } else if cg_is_refagg(g, m, pt) {
       cg_param_cty(&mut g, m, p, pt);
       cg_t(&mut g, "v_");
@@ -2797,6 +2805,66 @@ fn cg_proto(g: &mut Cg, m: &mut Mono, p: &Parser, x: u64) {
     }
   }
   cg_t(&mut g, ")");
+}
+
+/// `w` with `--ref-params`, else 0: without it the C is what stage0 writes.
+fn cg_le_width(g: &Cg, w: u64) -> u64 {
+  if g.refs {
+    return w;
+  }
+  return 0;
+}
+
+/// `unsigned char *bp = v_b->data + v_at;` for the first two parameters of
+/// `dn`. gcc makes one load or store of bp[0] .. bp[7], but not of
+/// data[at + 0] .. data[at + 7], where it does not see that they are
+/// neighbours.
+fn cg_le_ptr(g: &mut Cg, p: &Parser, dn: Node, arrow: Str) {
+  let b = node_at(p.nodes, dn.a);
+  let at = node_at(p.nodes, b.next);
+  cg_t(&mut g, "    unsigned char *bp = v_");
+  cg_src(&mut g, p, b.s, b.e);
+  cg_t(&mut g, arrow);
+  cg_t(&mut g, "data + v_");
+  cg_src(&mut g, p, at.s, at.e);
+  cg_t(&mut g, ";\n");
+}
+
+/// The body of a recognised `store_leN` (lepat.bastio), `w` bytes wide.
+fn cg_le_store(g: &mut Cg, p: &Parser, dn: Node, w: u64) {
+  let at = node_at(p.nodes, next_of(p, dn.a));
+  let v = node_at(p.nodes, at.next);
+  cg_le_ptr(&mut g, p, dn, "->");
+  let mut k = 0;
+  while k < w && k < 8
+    invariant k <= 8
+  {
+    cg_t(&mut g, "    bp[");
+    cg_n(&mut g, k);
+    cg_t(&mut g, "] = (unsigned char)(v_");
+    cg_src(&mut g, p, v.s, v.e);
+    cg_t(&mut g, " >> ");
+    cg_n(&mut g, 8 * k);
+    cg_t(&mut g, ");\n");
+    k = k + 1;
+  }
+}
+
+/// The body of a recognised `load_leN`, `w` bytes wide.
+fn cg_le_load(g: &mut Cg, p: &Parser, dn: Node, w: u64) {
+  cg_le_ptr(&mut g, p, dn, ".");
+  cg_t(&mut g, "    return (uint64_t)bp[0]");
+  let mut k = 1;
+  while k < w && k < 8
+    invariant k <= 8
+  {
+    cg_t(&mut g, " | (uint64_t)bp[");
+    cg_n(&mut g, k);
+    cg_t(&mut g, "] << ");
+    cg_n(&mut g, 8 * k);
+    k = k + 1;
+  }
+  cg_t(&mut g, ";\n");
 }
 
 fn cg_fn(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, x: u64) {
@@ -2824,7 +2892,15 @@ fn cg_fn(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, x: u64) {
   cg_proto(&mut g, &mut m, p, x);
   cg_t(&mut g, " {\n");
   cg_to_body(&mut g, start);
-  cg_block(&mut g, c, &mut m, p, dn.x, 1);
+  let st = cg_le_width(g, ir_le_store_size(p, xi.def));
+  let ld = cg_le_width(g, ir_le_load_size(p, xi.def));
+  if st != 0 {
+    cg_le_store(&mut g, p, dn, st);
+  } else if ld != 0 {
+    cg_le_load(&mut g, p, dn, ld);
+  } else {
+    cg_block(&mut g, c, &mut m, p, dn.x, 1);
+  }
   cg_t(&mut g, "}\n\n");
   cg_to_body(&mut g, start);
 }
