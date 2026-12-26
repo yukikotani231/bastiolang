@@ -2410,6 +2410,21 @@ fn a64_rt_arena(out: &mut Vec[u64], words: u64, second: bool) {
   w_s(&mut out, "\tmov x0, #1\n");
   w_s(&mut out, "1:\tadds x0, x0, #1             // the block's words, header included\n");
   w_s(&mut out, "\tb.cs 6f\n");
+  if second {
+    // Over 32 words: eight steps to the next power of two, up to 64 KiB (the C prelude's bst_block_words).
+    w_s(&mut out, "\tcmp x0, #32\n");
+    w_s(&mut out, "\tb.ls 1f\n");
+    w_s(&mut out, "\tcmp x0, #8192\n");
+    w_s(&mut out, "\tb.hi 1f\n");
+    w_s(&mut out, "\tsub x10, x0, #1\n");
+    w_s(&mut out, "\tclz x11, x10\n");
+    w_s(&mut out, "\tmov x12, #60\n");
+    w_s(&mut out, "\tsub x11, x12, x11\n");
+    w_s(&mut out, "\tlsr x10, x10, x11\n");
+    w_s(&mut out, "\tadd x10, x10, #1\n");
+    w_s(&mut out, "\tlsl x0, x10, x11\n");
+    w_s(&mut out, "1:\n");
+  }
   w_s(&mut out, "\tadrp x10, bst_rt_free_list\n");
   w_s(&mut out, "\tadd x10, x10, :lo12:bst_rt_free_list\n");
   w_s(&mut out, "2:\tldr x11, [x10]            // a free block of exactly that size first\n");
@@ -2461,7 +2476,12 @@ fn a64_rt_arena(out: &mut Vec[u64], words: u64, second: bool) {
     w_s(&mut out, "\tldr x11, [x14]\n");
     w_s(&mut out, "\tadrp x12, bst_rt_arena2_words\n");
     w_s(&mut out, "\tldr x12, [x12, :lo12:bst_rt_arena2_words]\n");
+    w_s(&mut out, "\tcmp x9, #0                  // what may fail leaves a sixteenth of it to what may not\n");
+    w_s(&mut out, "\tlsr x10, x12, #4\n");
+    w_s(&mut out, "\tcsel x10, xzr, x10, eq\n");
     w_s(&mut out, "\tsub x12, x12, x11\n");
+    w_s(&mut out, "\tsubs x12, x12, x10\n");
+    w_s(&mut out, "\tb.lo 6b\n");
     w_s(&mut out, "\tcmp x0, x12\n");
     w_s(&mut out, "\tb.hi 6b\n");
     w_s(&mut out, "\tadd x12, x11, x0\n");

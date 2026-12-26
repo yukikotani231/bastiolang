@@ -694,7 +694,7 @@ static void bst_puthex(uint64_t v) {
     for (int i = 60; i >= 0; i -= 4) bst_serial_write(0, (unsigned char)"0123456789abcdef"[(v >> i) & 15]);
 }
 
-/* Memory for Buf: a fixed arena with an exact-size free list, then the
+/* Memory for Buf: a fixed arena with an same-size free list, then the
  * extension bst_pool_init carves from RAM (an eighth of the pool, 6 MiB or more from 24 MiB), so
  * the kernel's own tables can grow with the machine. */
 #define BST_ARENA_WORDS (1u << 20)   /* 8 MiB */
@@ -704,12 +704,22 @@ static uint64_t *bst_arena2, bst_arena2_words, bst_arena2_top;
 typedef struct bst_free { uint64_t words; struct bst_free *next; } bst_free_t;
 static bst_free_t *bst_free_list = 0;           /* blocks of BST_BINS words or more */
 #define BST_BINS 1024
-static bst_free_t *bst_bin[BST_BINS];        /* exact-size free lists: pop in O(1) */
+static bst_free_t *bst_bin[BST_BINS];        /* free lists by size: pop in O(1) */
 static uint64_t bst_arena_lock;              /* every processor allocates from the one arena */
-/* An empty buffer with no memory when the arena is full. */
-static bst_buf bst_try_alloc(uint64_t n) {
+/* The size of a block: one over 32 words is rounded up to one of eight steps
+ * to the next power of two, up to 64 KiB. A free block is used again only for
+ * its own size, so a caller that picks many sizes (a system call's lengths)
+ * leaves blocks of few sizes behind, not one of each. */
+static uint64_t bst_block_words(uint64_t words) {
+    if (words <= 32 || words > 8192) return words;
+    int s = 60 - __builtin_clzll(words - 1);
+    return (((words - 1) >> s) + 1) << s;
+}
+/* An empty buffer with no memory when the arena is full, or would be left with
+ * less than `keep` words of its extension. */
+static bst_buf bst_take(uint64_t n, uint64_t keep) {
     uint64_t words = (n ? n : 1) + 1;            /* one header word for the size */
-    if (words < 2) words = 2;
+    words = bst_block_words(words < 2 ? 2 : words);
     uint64_t *blk = 0;
     bst_lock_acquire(&bst_arena_lock);
     if (words < BST_BINS) {
@@ -732,7 +742,7 @@ static bst_buf bst_try_alloc(uint64_t n) {
         blk = &bst_arena[bst_arena_top];
         bst_arena_top += words;
         blk[0] = words;
-    } else if (!blk && words <= bst_arena2_words - bst_arena2_top) {
+    } else if (!blk && words + keep <= bst_arena2_words - bst_arena2_top) {
         blk = &bst_arena2[bst_arena2_top];
         bst_arena2_top += words;
         blk[0] = words;
@@ -744,8 +754,11 @@ static bst_buf bst_try_alloc(uint64_t n) {
     bst_buf b = { n, blk + 1 };
     return b;
 }
+/* What may fail leaves a sixteenth of the extension to what may not, so a
+ * table that has grown as far as it can does not stop the kernel. */
+static bst_buf bst_try_alloc(uint64_t n) { return bst_take(n, bst_arena2_words / 16); }
 static bst_buf bst_alloc(uint64_t n) {
-    bst_buf b = bst_try_alloc(n);
+    bst_buf b = bst_take(n, 0);
     if (!b.data) { bst_puts("bastio: out of memory\n"); bst_halt(); }
     return b;
 }

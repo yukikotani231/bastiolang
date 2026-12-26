@@ -374,6 +374,7 @@ What will be 0.2.0.
 
 ### Fixed
 
+- `--target kernel`: many sizes of `alloc` no longer use the heap up. A free block is used again only for its own size, so a kernel that allocates by lengths its programs choose lost a block to every new length until `alloc` halted it. Sizes over 32 words are now rounded up to one of eight steps per power of two (up to 64 KiB, at most an eighth more), and `try_alloc` and the other allocations that may fail leave a sixteenth of the heap's extension to those that may not. All four runtimes (C and native, x86-64 and AArch64). The trusted runtime grows by 13 lines of C per architecture.
 - `http_read_request` answers an HTTP/1.1 request with no `Host` field, or more than one, with 400 (RFC 9112, section 3.2); it used to pass it on.
 - `json_member` compares a key written with escapes as the string it stands for (RFC 8259, section 4): `{"a\u0062": 1}` has the key `ab`. It compared the bytes as written.
 - `wrap[T](..)`, `wrap_add`, `wrap_sub` and `wrap_mul` are written for the
