@@ -149,7 +149,7 @@ fn main() -> u64 {
 
 Look at what the proof is doing. Each `cast[u16]` of a byte is a widening and is free. The shift `<< 8` must lose no bits, and the compiler sees the operand is at most 255, so the result is at most 65280 and fits. The two reads need `at + 1 < blen(b)`, which the `requires` provides. Nothing is checked when the program runs.
 
-You do not have to write these helpers yourself. [`core/endian.bastio`](lib-core-endian.md) has `load_le16`, `load_be32`, `store_le64` and the rest, each proved in bounds, and the native backends turn them into a single load or store.
+You do not have to write these helpers yourself. [`core/endian.bastio`](lib-core-endian.md) has `load_le16`, `load_be32`, `store_le64` and the rest, each proved in bounds, and the native backends (and the C backend with `--ref-params`) turn the little-endian ones into a single load or store.
 
 Here is a small record format: a magic number, a length and a one-byte checksum. The checksum is the sum of the other bytes modulo 256, which is exactly what `wrap_add` is for:
 
