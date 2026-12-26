@@ -687,7 +687,10 @@ static inline uint64_t bst_serial_poll(bst_serial s) {
     return (bst_inb(BST_COM1 + 5) & 0x01) ? bst_inb(BST_COM1) : 256;
 }
 
-static void bst_halt(void) { for (;;) __asm__ volatile ("cli; hlt"); }
+/* What the platform does when the kernel cannot go on, such as restart the
+ * machine; optional, and it may return: then the processor stops. */
+extern void bst_platform_stopped(void) __attribute__((weak));
+static void bst_halt(void) { if (bst_platform_stopped) bst_platform_stopped(); for (;;) __asm__ volatile ("cli; hlt"); }
 static void bst_puts(const char *m) { for (; *m; m++) bst_serial_write(0, (unsigned char)*m); }
 static void bst_puthex(uint64_t v) {
     bst_puts("0x");

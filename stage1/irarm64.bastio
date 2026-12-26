@@ -2761,10 +2761,15 @@ fn a64_runtime_kernel(out: &mut Vec[u64]) {
   w_s(&mut out, "\tadd x1, x1, :lo12:.Lrt_oom\n");
   w_s(&mut out, "\tmov x2, #22\n");
   w_s(&mut out, "\tbl bst_rt_puts\n");
-  w_s(&mut out, "bst_rt_halt:\n");
+  w_s(&mut out, "bst_rt_halt:                   // the kernel cannot go on: the platform's hook, if it has one, then stop\n");
   w_s(&mut out, "\tmsr daifset, #0xf\n");
+  w_s(&mut out, "\tadrp x0, bst_rt_stopped_ptr\n");
+  w_s(&mut out, "\tldr x0, [x0, :lo12:bst_rt_stopped_ptr]\n");
+  w_s(&mut out, "\tcbz x0, 1f\n");
+  w_s(&mut out, "\tblr x0\n");
+  w_s(&mut out, "1:\tmsr daifset, #0xf\n");
   w_s(&mut out, "\twfe\n");
-  w_s(&mut out, "\tb bst_rt_halt\n");
+  w_s(&mut out, "\tb 1b\n");
   w_s(&mut out, "bst_rt_puts:                    // write the x2 bytes at x1\n");
   w_s(&mut out, "\tstp x29, x30, [sp, #-32]!\n");
   w_s(&mut out, "\tmov x29, sp\n");
@@ -2844,6 +2849,8 @@ fn a64_runtime_kernel(out: &mut Vec[u64]) {
   w_s(&mut out, "\t.weak bst_uart_base           // a platform with the UART elsewhere defines its own\n");
   w_s(&mut out, "bst_uart_base:\t.quad 0x9000000\n");
   w_s(&mut out, "bst_rt_deferred_ptr:\t.quad bst_platform_deferred_ttbr0   // 0 for a platform without it (an adrp of a weak symbol is not 0)\n");
+  w_s(&mut out, "\t.weak bst_platform_stopped     // what the platform does when the kernel cannot go on\n");
+  w_s(&mut out, "bst_rt_stopped_ptr:\t.quad bst_platform_stopped\n");
   w_s(&mut out, "bst_rt_mmu_state_ptr:\t.quad bst_platform_mmu_state\n");
   w_s(&mut out, "bst_rt_table_free_ptr:\t.quad bst_platform_table_free\n");
   w_s(&mut out, "bst_rt_ram_limit_ptr:\t.quad bst_ram_limit\n");
