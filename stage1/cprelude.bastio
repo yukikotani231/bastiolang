@@ -402,7 +402,10 @@ fn cg_prelude_kernel(out: &mut Vec[u64]) {
   w_s(&mut out, "    return (bst_inb(BST_COM1 + 5) & 0x01) ? bst_inb(BST_COM1) : 256;\n");
   w_s(&mut out, "}\n");
   w_s(&mut out, "\n");
-  w_s(&mut out, "static void bst_halt(void) { for (;;) __asm__ volatile (\"cli; hlt\"); }\n");
+  w_s(&mut out, "/* What the platform does when the kernel cannot go on, such as restart the\n");
+  w_s(&mut out, " * machine; optional, and it may return: then the processor stops. */\n");
+  w_s(&mut out, "extern void bst_platform_stopped(void) __attribute__((weak));\n");
+  w_s(&mut out, "static void bst_halt(void) { if (bst_platform_stopped) bst_platform_stopped(); for (;;) __asm__ volatile (\"cli; hlt\"); }\n");
   w_s(&mut out, "static void bst_puts(const char *m) { for (; *m; m++) bst_serial_write(0, (unsigned char)*m); }\n");
   w_s(&mut out, "static void bst_puthex(uint64_t v) {\n");
   w_s(&mut out, "    bst_puts(\"0x\");\n");
@@ -3875,7 +3878,10 @@ fn cg_prelude_kernel_a64(out: &mut Vec[u64]) {
   w_s(&mut out, "    return (u[BST_UART_FR] & 0x10) ? 256 : (u[BST_UART_DR] & 0xFF);\n");
   w_s(&mut out, "}\n");
   w_s(&mut out, "\n");
-  w_s(&mut out, "static void bst_halt(void) { for (;;) __asm__ volatile (\"msr daifset, #0xf; wfi\"); }\n");
+  w_s(&mut out, "/* What the platform does when the kernel cannot go on, such as restart the\n");
+  w_s(&mut out, " * machine; optional, and it may return: then the processor stops. */\n");
+  w_s(&mut out, "extern void bst_platform_stopped(void) __attribute__((weak));\n");
+  w_s(&mut out, "static void bst_halt(void) { if (bst_platform_stopped) bst_platform_stopped(); for (;;) __asm__ volatile (\"msr daifset, #0xf; wfi\"); }\n");
   w_s(&mut out, "static void bst_puts(const char *m) { for (; *m; m++) bst_serial_write(0, (unsigned char)*m); }\n");
   w_s(&mut out, "static void bst_puthex(uint64_t v) {\n");
   w_s(&mut out, "    bst_puts(\"0x\");\n");
