@@ -2830,11 +2830,20 @@ fn cg_le_ptr(g: &mut Cg, p: &Parser, dn: Node, arrow: Str) {
   cg_t(&mut g, ";\n");
 }
 
-/// The body of a recognised `store_leN` (lepat.bastio), `w` bytes wide.
+/// The body of a recognised `store_leN` (lepat.bastio), `w` bytes wide: a
+/// copy of the value's bytes where they lie that way round already. Stores
+/// of single bytes are one instruction too if gcc sees them side by side,
+/// but not once it has worked out a value chosen between two (a field that
+/// depends on a condition) byte by byte.
 fn cg_le_store(g: &mut Cg, p: &Parser, dn: Node, w: u64) {
   let at = node_at(p.nodes, next_of(p, dn.a));
   let v = node_at(p.nodes, at.next);
   cg_le_ptr(&mut g, p, dn, "->");
+  cg_t(&mut g, "#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__\n    __builtin_memcpy(bp, &v_");
+  cg_src(&mut g, p, v.s, v.e);
+  cg_t(&mut g, ", ");
+  cg_n(&mut g, w);
+  cg_t(&mut g, ");\n#else\n");
   let mut k = 0;
   while k < w && k < 8
     invariant k <= 8
@@ -2848,6 +2857,7 @@ fn cg_le_store(g: &mut Cg, p: &Parser, dn: Node, w: u64) {
     cg_t(&mut g, ");\n");
     k = k + 1;
   }
+  cg_t(&mut g, "#endif\n");
 }
 
 /// The body of a recognised `load_leN`, `w` bytes wide.

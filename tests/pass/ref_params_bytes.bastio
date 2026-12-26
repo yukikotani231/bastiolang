@@ -27,6 +27,20 @@ fn chase(b: &mut Bytes, i: u64)
   bset(&mut b, i + 3, bget(b, i + 2) ^ bget(b, i + 1));
 }
 
+// Stores of a value chosen by a condition.
+fn choose(b: &mut Bytes, i: u64, c: bool, x: u64)
+  requires i + 14 <= blen(b)
+  ensures blen(b) == blen(old(b))
+{
+  let mut v = x;
+  if c {
+    v = x ^ 0xFF00FF00FF00FF00;
+  }
+  store_le64(&mut b, i, v);
+  store_le32(&mut b, i + 8, wrap[u32](v / 256));
+  store_le16(&mut b, i + 12, wrap[u16](v / 65536));
+}
+
 fn main() -> u64 {
   let mut t = Two { a: balloc(24), b: balloc(24), n: 0 };
   let mut ok = true;
@@ -60,6 +74,11 @@ fn main() -> u64 {
   bset(&mut t.a, 3, 9);
   chase(&mut t.a, 3);
   if bget(t.a, 4) != 9 || bget(t.a, 5) != 12 || bget(t.a, 6) != 5 { ok = false; }
+  choose(&mut t.a, 1, false, 0x0102030405060708);
+  choose(&mut t.b, 9, true, 0x0102030405060708);
+  if load_be64(t.a, 1) != 0x0807060504030201 || load_be64(t.b, 9) != 0x08F806FA04FC02FE { ok = false; }
+  if load_be32(t.a, 9) != 0x07060504 || load_be32(t.b, 17) != 0xF806FA04 { ok = false; }
+  if load_be16(t.a, 13) != 0x0605 || load_be16(t.b, 21) != 0x06FA { ok = false; }
   bfree(t.a);
   bfree(t.b);
   if ok { return 0; }
