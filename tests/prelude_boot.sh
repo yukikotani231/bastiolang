@@ -10,6 +10,10 @@
 # - with two runs of RAM, a page id in the second run must name a page in
 #   that run, whether taken zeroed or dirty (bst_page_at,
 #   bst_pool_take_dirty).
+# And the kernel's heap (bst_take, bst_free), whose sizes a program can pick
+# through the lengths it passes to system calls: many sizes, one after the
+# other, must not use the heap up, and an allocation that may fail must leave
+# room for one that may not.
 # stage1's prelude (stage1/cprelude.bastio) is byte-identical (difftest),
 # so this covers both C backends.
 #
@@ -116,3 +120,69 @@ int main(void) {
 PY
 cc -O1 -w -o "$tmp/t" "$tmp/t.c"
 "$tmp/t"
+
+python3 - "$tmp/h.c" <<'PY'
+import sys
+s = open("stage0/src/codegen.rs").read()
+i = s.index("#define BST_ARENA_WORDS (1u << 20)")
+j = s.index("static void bst_free(bst_buf b) {", i)
+heap = s[i:s.index("\n}\n", j) + 3]
+open(sys.argv[1], "w").write(r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef struct { uint64_t len; uint64_t *data; } bst_buf;
+static void bst_lock_acquire(uint64_t *l) { (void)l; }
+static void bst_lock_release(uint64_t *l) { (void)l; }
+static int stopped;
+static void bst_puts(const char *s) { (void)s; }
+static void bst_halt(void) { stopped = 1; }
+''' + heap + r'''
+static int bad;
+static void want(const char *what, int ok) {
+    printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    bad += !ok;
+}
+int main(void) {
+    bst_arena2_words = 1u << 21;
+    bst_arena2 = malloc(16u << 20);
+    for (uint64_t n = 1; n < 8191; n++) {
+        bst_buf b = bst_alloc(n);
+        for (uint64_t i = 0; i < n; i++) if (b.data[i]) { want("a used block is zeroed again", 0); return 1; }
+        for (uint64_t i = 0; i < n; i++) b.data[i] = ~0ull;
+        bst_free(b);
+    }
+    want("8190 sizes one after the other take less than 1 MiB", bst_arena_top + bst_arena2_top < 1u << 17);
+    bst_buf keep[64];
+    int over = 0;
+    for (int i = 0; i < 64; i++) {                      /* neighbours do not overlap */
+        keep[i] = bst_alloc(30 + 37 * i);
+        for (uint64_t k = 0; k < keep[i].len; k++) keep[i].data[k] = i;
+    }
+    for (int i = 0; i < 64; i++) for (uint64_t k = 0; k < keep[i].len; k++) over |= keep[i].data[k] != (uint64_t)i;
+    want("blocks do not overlap", !over);
+    bst_buf big = bst_alloc(1000000);
+    while (bst_try_alloc(10000).data) { }
+    while (bst_try_alloc(100).data) { }
+    want("what may fail leaves the last 128 KiB of the extension", bst_arena2_words - bst_arena2_top >= 16384);
+    want("and what may not still gets it", bst_alloc(12000).data != 0 && !stopped);
+    want("a size past the heap is refused", !bst_try_alloc(1ull << 60).data);
+    want("nothing of 9000 words is left for what may fail", !bst_try_alloc(8999).data);
+    bst_free(big);
+    int got = 0, clean = 1;                             /* 111 blocks of 9000 words fit in the old one, which had 1000001 */
+    bst_buf part[200];
+    while (got < 200 && (part[got] = bst_try_alloc(8999)).data) {
+        for (uint64_t k = 0; k < 8999; k++) { clean &= part[got].data[k] == 0; part[got].data[k] = got; }
+        got++;
+    }
+    for (int i = 0; i < got; i++) for (uint64_t k = 0; k < 8999; k++) clean &= part[i].data[k] == (uint64_t)i;
+    want("a big free block is used for smaller ones", got == 111);
+    want("whose parts are zeroed and do not overlap", clean);
+    bst_alloc(1u << 21);
+    want("what may not fail stops the kernel when nothing is left", stopped);
+    return bad != 0;
+}
+''')
+PY
+cc -O1 -w -o "$tmp/h" "$tmp/h.c"
+"$tmp/h"
