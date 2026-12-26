@@ -410,7 +410,7 @@ fn cg_prelude_kernel(out: &mut Vec[u64]) {
   w_s(&mut out, "}\n");
   w_s(&mut out, "\n");
   w_s(&mut out, "/* Memory for Buf: a fixed arena with an exact-size free list, then the\n");
-  w_s(&mut out, " * extension bst_pool_init carves from RAM (an eighth of the pool, at least 4 MiB), so\n");
+  w_s(&mut out, " * extension bst_pool_init carves from RAM (an eighth of the pool, 6 MiB or more from 24 MiB), so\n");
   w_s(&mut out, " * the kernel's own tables can grow with the machine. */\n");
   w_s(&mut out, "#define BST_ARENA_WORDS (1u << 20)   /* 8 MiB */\n");
   w_s(&mut out, "static uint64_t bst_arena[BST_ARENA_WORDS];\n");
@@ -499,7 +499,7 @@ fn cg_prelude_kernel(out: &mut Vec[u64]) {
   w_s(&mut out, " * PCI one below 4 GiB have none. A map outside the first 1 GiB is not read.\n");
   w_s(&mut out, " * The front of the run that holds them is carved off for the pool's\n");
   w_s(&mut out, " * bookkeeping: two 32-bit counters a page (leases, shared references) and\n");
-  w_s(&mut out, " * the arena's extension of an eighth of the pool (at least 4 MiB). */\n");
+  w_s(&mut out, " * the arena's extension of an eighth of the pool (6 MiB or more from 24 MiB). */\n");
   w_s(&mut out, "extern char _end[];\n");
   w_s(&mut out, "/* Where the image starts, if the linker script says: the runs of RAM from\n");
   w_s(&mut out, " * 1 MiB up to it join the pool, since nothing else uses them. */\n");
@@ -605,7 +605,7 @@ fn cg_prelude_kernel(out: &mut Vec[u64]) {
   w_s(&mut out, "    /* The bookkeeping, from the first run with room (the arena extension\n");
   w_s(&mut out, "     * only if there is room for it too). */\n");
   w_s(&mut out, "    uint64_t counters = (pages * 8 + 4095) / 4096, ext = pages / 8, r = n;\n");
-  w_s(&mut out, "    if (pages >= 8192 && ext < 1536) ext = 1536;   /* from 32 MiB of pages: at least 6 MiB */\n");
+  w_s(&mut out, "    if (pages >= 6144 && ext < 1536) ext = 1536;   /* from 24 MiB of pages: at least 6 MiB */\n");
   w_s(&mut out, "    for (int tries = 0; tries < 2 && r == n; tries++) {\n");
   w_s(&mut out, "        if (tries) ext = 0;\n");
   w_s(&mut out, "        for (r = 0; r < n && (hi[r] - lo[r]) / 4096 <= counters + ext; r++) {}\n");
@@ -3883,7 +3883,7 @@ fn cg_prelude_kernel_a64(out: &mut Vec[u64]) {
   w_s(&mut out, "}\n");
   w_s(&mut out, "\n");
   w_s(&mut out, "/* Memory for Buf: a fixed arena with an exact-size free list, then the\n");
-  w_s(&mut out, " * extension bst_pool_init carves from RAM (an eighth of the pool, at least 4 MiB), so\n");
+  w_s(&mut out, " * extension bst_pool_init carves from RAM (an eighth of the pool, 6 MiB or more from 24 MiB), so\n");
   w_s(&mut out, " * the kernel's own tables can grow with the machine. */\n");
   w_s(&mut out, "#define BST_ARENA_WORDS (1u << 20)   /* 8 MiB */\n");
   w_s(&mut out, "static uint64_t bst_arena[BST_ARENA_WORDS];\n");
@@ -4000,7 +4000,7 @@ fn cg_prelude_kernel_a64(out: &mut Vec[u64]) {
   w_s(&mut out, "    /* The bookkeeping, from the first run with room (the arena extension\n");
   w_s(&mut out, "     * only if there is room for it too). */\n");
   w_s(&mut out, "    uint64_t counters = (pages * 8 + 4095) / 4096, ext = pages / 8, r = n;\n");
-  w_s(&mut out, "    if (pages >= 8192 && ext < 1536) ext = 1536;   /* from 32 MiB of pages: at least 6 MiB */\n");
+  w_s(&mut out, "    if (pages >= 6144 && ext < 1536) ext = 1536;   /* from 24 MiB of pages: at least 6 MiB */\n");
   w_s(&mut out, "    for (int tries = 0; tries < 2 && r == n; tries++) {\n");
   w_s(&mut out, "        if (tries) ext = 0;\n");
   w_s(&mut out, "        for (r = 0; r < n && (hi[r] - lo[r]) / 4096 <= counters + ext; r++) {}\n");

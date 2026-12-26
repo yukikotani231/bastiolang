@@ -11,7 +11,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75   # takes 34 to 45 on a hosted runner
     steps:
       - uses: actions/checkout@v5
       - name: Install Z3 and cvc5
@@ -80,13 +80,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15-intel]
+        os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75   # Intel takes 42 to 47
     steps:
       - uses: actions/checkout@v5
-      - name: Install Z3 and GNU coreutils
-        run: brew install z3 coreutils
+      # From PyPI, which has a built Z3 for both processors: Homebrew has none
+      # for Intel any more and would build it, CMake and Python from source.
+      - name: Install Z3
+        run: |
+          python3 -m venv "$RUNNER_TEMP/z3-venv"
+          "$RUNNER_TEMP/z3-venv/bin/pip" install --only-binary :all: z3-solver==5.1.0.0
+          mkdir "$RUNNER_TEMP/z3-bin"
+          ln -s "$RUNNER_TEMP/z3-venv/bin/z3" "$RUNNER_TEMP/z3-bin/z3"
+          echo "$RUNNER_TEMP/z3-bin" >> "$GITHUB_PATH"
+          echo "JOBS=$(sysctl -n hw.ncpu)" >> "$GITHUB_ENV"     # macOS has no nproc (tests/pfor.sh)
       - name: Tool versions
         run: |
           rustc --version
@@ -105,10 +113,10 @@ jobs:
           tail -1 run.log
           exit $rc
       - name: Native AArch64 backend (Mach-O), assembled, linked and signed by bastioc1 itself
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         run: NATIVE_OS=macos tests/aarch64_native.sh
       - name: Native AArch64 backend (Mach-O), Apple's as and cc instead of bastioc1's own
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         run: NATIVE_OS=macos GNU_LINK=1 tests/aarch64_native.sh
       - name: Native x86-64 backend (Mach-O), assembled and linked by bastioc1 itself
         if: matrix.os == 'macos-15-intel'
@@ -119,7 +127,7 @@ jobs:
       - name: Example libraries as Mach-O objects, linked with their C harnesses
         run: tests/macos_lib.sh
       - name: Tests with the compiler built by the native backend (AArch64)
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         run: |
           # bastioc1 compiled to a Mach-O executable by the native backend, then used
           # as the compiler of the whole suite (it starts z3 and cc itself).
@@ -130,7 +138,7 @@ jobs:
           tail -3 run-native.log
           exit $rc
       - name: Front end and verifier against stage0 (difftest, dumps)
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         run: DIFFTEST_PARTS=dumps stage1/difftest.sh
       - name: Tests with the compiler built by the native backend (x86-64)
         if: matrix.os == 'macos-15-intel'
