@@ -695,7 +695,7 @@ static void bst_puthex(uint64_t v) {
 }
 
 /* Memory for Buf: a fixed arena with an exact-size free list, then the
- * extension bst_pool_init carves from RAM (an eighth of the pool, at least 4 MiB), so
+ * extension bst_pool_init carves from RAM (an eighth of the pool, 6 MiB or more from 24 MiB), so
  * the kernel's own tables can grow with the machine. */
 #define BST_ARENA_WORDS (1u << 20)   /* 8 MiB */
 static uint64_t bst_arena[BST_ARENA_WORDS];
@@ -784,7 +784,7 @@ static void bst_print(uint64_t v) {
  * PCI one below 4 GiB have none. A map outside the first 1 GiB is not read.
  * The front of the run that holds them is carved off for the pool's
  * bookkeeping: two 32-bit counters a page (leases, shared references) and
- * the arena's extension of an eighth of the pool (at least 4 MiB). */
+ * the arena's extension of an eighth of the pool (6 MiB or more from 24 MiB). */
 extern char _end[];
 /* Where the image starts, if the linker script says: the runs of RAM from
  * 1 MiB up to it join the pool, since nothing else uses them. */
@@ -890,7 +890,7 @@ static bst_pool bst_pool_init(uint64_t mbi) {
     /* The bookkeeping, from the first run with room (the arena extension
      * only if there is room for it too). */
     uint64_t counters = (pages * 8 + 4095) / 4096, ext = pages / 8, r = n;
-    if (pages >= 8192 && ext < 1536) ext = 1536;   /* from 32 MiB of pages: at least 6 MiB */
+    if (pages >= 6144 && ext < 1536) ext = 1536;   /* from 24 MiB of pages: at least 6 MiB */
     for (int tries = 0; tries < 2 && r == n; tries++) {
         if (tries) ext = 0;
         for (r = 0; r < n && (hi[r] - lo[r]) / 4096 <= counters + ext; r++) {}
