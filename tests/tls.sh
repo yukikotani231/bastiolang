@@ -59,6 +59,20 @@ make_cert() { # name kind ca names [ca_flag [hash]]
 }
 port=24000
 suites=TLS_CHACHA20_POLY1305_SHA256
+v12=
+# Starts a TLS 1.2 server with one cipher (OpenSSL name) and sets $port.
+serve12() { # cert key cipher
+  port=$((port + 1))
+  openssl s_server -www -accept "127.0.0.1:$port" -tls1_2 -cipher "$3" -groups X25519:P-256:P-384 \
+    -cert "$tmp/$1.pem" -key "$tmp/$2.key" >"$tmp/server.log" 2>&1 &
+  pids+=($!)
+  local i
+  for i in $(seq 1 100); do
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && return 0
+    sleep 0.1
+  done
+  echo "tls: the server did not start"; cat "$tmp/server.log"; return 1
+}
 # Starts a server with the certificate file cert (its chain behind it) and key, and sets $port.
 serve() { # cert key [chain]
   port=$((port + 1))
@@ -77,7 +91,7 @@ serve() { # cert key [chain]
 # Runs the client against the server on $port and checks its exit code.
 client() { # description want(0|nonzero) name roots now
   local d=$1 want=$2 name=$3 roots=$4 t=${5:-$(date +%s)}
-  timeout 60 "$tmp/httpsget" "$port" "$name" "$tmp/$roots" "$tmp/seed" "$t" > "$tmp/out" 2>&1
+  timeout 60 "$tmp/httpsget" "$port" "$name" "$tmp/$roots" "$tmp/seed" "$t" $v12 > "$tmp/out" 2>&1
   local rc=$?
   if [ "$want" = 0 ] && [ $rc != 0 ]; then fail "$d: exit $rc"; sed 's/^/    /' "$tmp/out" | head -5
   elif [ "$want" != 0 ] && [ $rc = 0 ]; then fail "$d: accepted"; sed 's/^/    /' "$tmp/out" | head -5
@@ -115,6 +129,15 @@ serve eclocal eclocal && {
   system_client "std/https: untrusted root" 1 localhost other.roots
 }
 suites=TLS_AES_128_GCM_SHA256
+# A client that offers only TLS 1.2: a server that speaks both answers with 1.2, one that only speaks 1.3 fails it.
+port=$((port + 1))
+openssl s_server -www -accept "127.0.0.1:$port" -cert "$tmp/eclocal.pem" -key "$tmp/eclocal.key" >"$tmp/server.log" 2>&1 &
+pids+=($!)
+for i in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.1; done
+v12=1200
+client "client that offers only TLS 1.2: a server of both" 0 localhost ec.roots
+v12=
+serve eclocal eclocal && { v12=1200; client "client that offers only TLS 1.2: a TLS 1.3 only server" 1 localhost ec.roots; v12=; }
 serve eclocal eclocal && client "AES-128-GCM only server" 0 localhost ec.roots
 suites=TLS_AES_256_GCM_SHA384
 serve eclocal eclocal && client "AES-256-GCM only server (SHA-384 key schedule)" 0 localhost ec.roots
@@ -152,12 +175,34 @@ serve chainleaf chainleaf mid && {
   client "chain through an intermediate" 0 localhost ec.roots
   client "chain, root of another chain" 1 localhost rsa.roots
 }
+# The server sends a certificate after the one a root signed (as servers do
+# with a root that another, older root cross-signed): the chain ends there.
+cat "$tmp/mid.pem" "$tmp/other.pem" > "$tmp/midextra.pem"
+serve chainleaf chainleaf midextra && client "chain with an extra certificate after the trusted one" 0 localhost ec.roots
 # The server sends only the leaf: the intermediate is missing.
 serve chainleaf chainleaf && client "intermediate missing" 1 localhost ec.roots
 # A leaf signed by a certificate that is not a CA.
 make_cert notca ec ecca "DNS:localhost"
 make_cert badchild ec notca "DNS:localhost"
 serve badchild badchild notca && client "signer is not a CA" 1 localhost ec.roots
+
+# TLS 1.2 (ECDHE with X25519): refused unless the client allows it, then every suite.
+serve12 eclocal eclocal ECDHE-ECDSA-AES128-GCM-SHA256 && {
+  client "TLS 1.2 server, client that wants TLS 1.3" 1 localhost ec.roots
+  v12=12
+  client "TLS 1.2: ECDHE-ECDSA-AES128-GCM-SHA256" 0 localhost ec.roots
+  client "TLS 1.2: wrong name" 1 example.org ec.roots
+  client "TLS 1.2: untrusted root" 1 localhost other.roots
+  v12=
+}
+v12=12
+serve12 eclocal eclocal ECDHE-ECDSA-AES256-GCM-SHA384 && client "TLS 1.2: ECDHE-ECDSA-AES256-GCM-SHA384" 0 localhost ec.roots
+serve12 eclocal eclocal ECDHE-ECDSA-CHACHA20-POLY1305 && client "TLS 1.2: ECDHE-ECDSA-CHACHA20-POLY1305" 0 localhost ec.roots
+serve12 rsalocal rsalocal ECDHE-RSA-AES128-GCM-SHA256 && client "TLS 1.2: ECDHE-RSA-AES128-GCM-SHA256" 0 localhost rsa.roots
+serve12 rsalocal rsalocal ECDHE-RSA-AES256-GCM-SHA384 && client "TLS 1.2: ECDHE-RSA-AES256-GCM-SHA384" 0 localhost rsa.roots
+serve12 rsalocal rsalocal ECDHE-RSA-CHACHA20-POLY1305 && client "TLS 1.2: ECDHE-RSA-CHACHA20-POLY1305" 0 localhost rsa.roots
+serve chainleaf chainleaf mid && client "TLS 1.3 server, client that allows TLS 1.2" 0 localhost ec.roots
+v12=
 
 # https_fetch (URLs, host lookup, redirects) against a small HTTPS server in python3 with the ECDSA certificate.
 if command -v python3 >/dev/null; then
@@ -235,6 +280,120 @@ PY
   fetch "fetch: untrusted root" "$base/ok" other.roots 1 "no answer"
   fetch "fetch: address where the certificate has a name" "https://127.0.0.1:$port/ok" ec.roots 1 "no answer"
   fetch "fetch: not an https URL" "http://localhost:$port/ok" ec.roots 1 "no answer"
+fi
+
+# The server of core/tls13server (examples/httpsserve) against OpenSSL's client.
+if command -v python3 >/dev/null; then
+  "$BASTIOC" -o "$tmp/httpsserve" examples/httpsserve.bastio >/dev/null || fail "cannot build examples/httpsserve.bastio"
+  # The raw key httpsserve reads: the P-256 scalar, or the RSA modulus and
+  # private exponent of the same length.
+  rawkey() { # name kind(ec|rsa)
+    openssl "$2" -in "$tmp/$1.key" -noout -text 2>/dev/null | python3 -c '
+import re, sys
+t, kind, out = sys.stdin.read(), sys.argv[1], sys.argv[2]
+def field(name):
+    m = re.search(name + r":\s*\n((?:\s+[0-9a-f:]+\n)+)", t)
+    return bytes.fromhex(re.sub(r"[\s:]", "", m.group(1))).lstrip(b"\0")
+if kind == "ec":
+    key = field("priv").rjust(32, b"\0")
+else:
+    n = field("modulus"); key = n + field("privateExponent").rjust(len(n), b"\0")
+open(out, "wb").write(key)' "$2" "$tmp/$1.raw"
+  }
+  sserve() { # chain key kind [roots mode]
+    port=$((port + 1))
+    "$tmp/httpsserve" "$port" "$tmp/$1" "$3" "$tmp/$2.raw" 1000 ${4:+"$tmp/$4" $5} >"$tmp/serve.log" 2>&1 &
+    pids+=($!)
+    local i
+    for i in $(seq 1 100); do
+      (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && return 0
+      sleep 0.1
+    done
+    echo "tls: the server did not start"; cat "$tmp/serve.log"; return 1
+  }
+  sclient() { # description want(0|1) text CAfile [s_client options...]
+    local d=$1 want=$2 text=$3 ca=$4 out rc
+    shift 4
+    out=$(printf 'GET / HTTP/1.0\r\nHost: localhost\r\n\r\n' | timeout 20 openssl s_client -connect "127.0.0.1:$port" \
+      -CAfile "$tmp/$ca" -verify_return_error -verify_hostname localhost -ign_eof "$@" 2>&1); rc=$?
+    if [ "$want" = 0 ] && { [ $rc != 0 ] || ! printf '%s' "$out" | grep -qF -- "$text"; }; then
+      fail "$d: exit $rc"; printf "%s\n" "$out" | grep -iE "error|alert|verify" | head -3 | sed "s/^/    /"
+    elif [ "$want" != 0 ] && printf '%s' "$out" | grep -qF -- "hello alpn"; then fail "$d: answered"
+    else echo "ok   $d"; fi
+  }
+  openssl x509 -in "$tmp/eclocal.pem" -outform DER -out "$tmp/eclocal.der"
+  openssl x509 -in "$tmp/rsalocal.pem" -outform DER -out "$tmp/rsalocal.der"
+  openssl x509 -in "$tmp/chainleaf.pem" -outform DER -out "$tmp/chainleaf.der"
+  openssl x509 -in "$tmp/mid.pem" -outform DER -out "$tmp/mid.der"
+  cat "$tmp/chainleaf.der" "$tmp/mid.der" > "$tmp/chain2.der"
+  rawkey eclocal ec; rawkey rsalocal rsa; rawkey chainleaf ec
+  sserve eclocal.der eclocal 2 && {
+    sclient "server: ECDSA certificate, ALPN and SNI" 0 "hello alpn=http/1.1 sni=localhost" ecca.pem -servername localhost -alpn h2,http/1.1
+    sclient "server: ALPN, the server's preference" 0 "hello alpn=http/1.1" ecca.pem -alpn h2,http/1.1
+    sclient "server: no ALPN, no SNI" 0 "hello alpn= sni=" ecca.pem -noservername
+    sclient "server: TLS_AES_128_GCM_SHA256" 0 "Cipher is TLS_AES_128_GCM_SHA256" ecca.pem -ciphersuites TLS_AES_128_GCM_SHA256
+    sclient "server: TLS_AES_256_GCM_SHA384" 0 "Cipher is TLS_AES_256_GCM_SHA384" ecca.pem -ciphersuites TLS_AES_256_GCM_SHA384
+    sclient "server: TLS_CHACHA20_POLY1305_SHA256" 0 "Cipher is TLS_CHACHA20_POLY1305_SHA256" ecca.pem -ciphersuites TLS_CHACHA20_POLY1305_SHA256
+    sclient "server: client that trusts another root" 1 "" other.pem
+    sclient "server: client that only speaks TLS 1.2" 1 "" ecca.pem -tls1_2
+    sclient "server: client with no X25519 share (no HelloRetryRequest yet)" 1 "" ecca.pem -groups P-256
+  }
+  # A client certificate, asked for by the server (httpsserve ROOTS MODE).
+  make_cert clicert ec ecca "DNS:client.local" || fail "cannot make the client certificate"
+  make_cert clirsa rsa ecca "DNS:client.local" || fail "cannot make the RSA client certificate"
+  make_ca otherca ec || fail "cannot make another CA"
+  make_cert clifake ec otherca "DNS:client.local" || fail "cannot make the other client certificate"
+  cp "$tmp/ecca.der" "$tmp/ec.roots"
+  sserve eclocal.der eclocal 2 ec.roots 1 && {
+    sclient "client auth (request): ECDSA client certificate" 0 "peer=1" ecca.pem -cert "$tmp/clicert.pem" -key "$tmp/clicert.key"
+    sclient "client auth (request): RSA client certificate" 0 "peer=1" ecca.pem -cert "$tmp/clirsa.pem" -key "$tmp/clirsa.key"
+    sclient "client auth (request): no client certificate" 0 "peer=0" ecca.pem
+    sclient "client auth (request): certificate of another CA" 0 "peer=6" ecca.pem -cert "$tmp/clifake.pem" -key "$tmp/clifake.key"
+  }
+  sserve eclocal.der eclocal 2 ec.roots 2 && {
+    sclient "client auth (require): good client certificate" 0 "peer=1" ecca.pem -cert "$tmp/clicert.pem" -key "$tmp/clicert.key"
+    sclient "client auth (require): no client certificate" 1 "" ecca.pem
+    sclient "client auth (require): certificate of another CA" 1 "" ecca.pem -cert "$tmp/clifake.pem" -key "$tmp/clifake.key"
+  }
+  sserve rsalocal.der rsalocal 1 && sclient "server: RSA certificate (rsa_pss_rsae_sha256)" 0 "Peer signature type: RSA-PSS" rsaca.pem
+  sserve chain2.der chainleaf 2 && sclient "server: chain through an intermediate" 0 "hello alpn" ecca.pem
+  sserve rsalocal.der eclocal 2 && sclient "server: key that does not match the certificate" 1 "" rsaca.pem
+  # A client certificate that httpsget shows when OpenSSL's server asks for one.
+  openssl x509 -in "$tmp/clicert.pem" -outform DER -out "$tmp/clicert.der"
+  openssl x509 -in "$tmp/clirsa.pem" -outform DER -out "$tmp/clirsa.der"
+  openssl x509 -in "$tmp/clifake.pem" -outform DER -out "$tmp/clifake.der"
+  rawkey clicert ec; rawkey clirsa rsa; rawkey clifake ec
+  authserve() { # mode (verify: asks, Verify: requires)
+    port=$((port + 1))
+    openssl s_server -www -accept "127.0.0.1:$port" -tls1_3 -ciphersuites "$suites" -groups X25519 \
+      -cert "$tmp/eclocal.pem" -key "$tmp/eclocal.key" -CAfile "$tmp/ecca.pem" -verify_return_error -"$1" 1 >"$tmp/server.log" 2>&1 &
+    pids+=($!)
+    local i
+    for i in $(seq 1 100); do
+      (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && return 0
+      sleep 0.1
+    done
+    echo "tls: the server did not start"; cat "$tmp/server.log"; return 1
+  }
+  cclient() { # description want(0|1) [chain kind key]
+    local d=$1 want=$2 id=()
+    [ -n "${3:-}" ] && id=("$tmp/$3.der" "$4" "$tmp/$5.raw")
+    timeout 60 "$tmp/httpsget" "$port" localhost "$tmp/ec.roots" "$tmp/seed" "$(date +%s)" 0 "${id[@]}" > "$tmp/out" 2>&1
+    local rc=$?
+    if [ "$want" = 0 ] && [ $rc != 0 ]; then fail "$d: exit $rc"; sed 's/^/    /' "$tmp/out" | head -5
+    elif [ "$want" != 0 ] && [ $rc = 0 ]; then fail "$d: accepted"; sed 's/^/    /' "$tmp/out" | head -5
+    else echo "ok   $d"; fi
+  }
+  authserve Verify && {
+    cclient "client certificate (required): ECDSA" 0 clicert 2 clicert
+    cclient "client certificate (required): RSA" 0 clirsa 1 clirsa
+    cclient "client certificate (required): none" 1
+    cclient "client certificate (required): certificate of another CA" 1 clifake 2 clifake
+  }
+  authserve verify && {
+    cclient "client certificate (asked): ECDSA" 0 clicert 2 clicert
+    cclient "client certificate (asked): none" 0
+  }
 fi
 
 [ $fails = 0 ] && echo "tls: all passed" || { echo "tls: $fails failed"; exit 1; }

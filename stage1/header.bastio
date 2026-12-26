@@ -142,6 +142,18 @@ fn trusted_base(out: &mut Vec[u64], arch: u64) {
   w_s(&mut out, "prelude f64: ");
   w_num(&mut out, hd_part_lines(PART_F64));
   w_s(&mut out, " lines, added to a hosted program that calls an f64_* builtin (stage1 only)\n");
+  w_s(&mut out, "prelude sys: ");
+  w_num(&mut out, hd_part_lines(PART_SYS));
+  w_s(&mut out, " lines, added to a hosted program that calls host_sys (stage1 only)\n");
+  w_s(&mut out, "prelude spawn_err: ");
+  w_num(&mut out, hd_part_lines(PART_SPAWN_ERR));
+  w_s(&mut out, " lines, added to a hosted program that calls host_spawn_err, child_read_err_line or child_kill (stage1 only)\n");
+  w_s(&mut out, "prelude child_async: ");
+  w_num(&mut out, hd_part_lines(PART_CHILD_ASYNC));
+  w_s(&mut out, " lines, added to a hosted program that calls child_fd, child_try_read or child_try_wait (stage1 only)\n");
+  w_s(&mut out, "prelude thread: ");
+  w_num(&mut out, hd_part_lines(PART_THREAD));
+  w_s(&mut out, " lines, added to a hosted program that calls thread_spawn, thread_join, par_each or an sbytes_*, chan_* or share_* builtin (stage1 only)\n");
   w_s(&mut out, "prelude code: ");
   w_num(&mut out, hd_part_lines(PART_CODE));
   w_s(&mut out, " lines, added to a hosted program that calls code_build, code_call or code_free (stage1 only)\n");
@@ -165,6 +177,19 @@ fn trusted_base(out: &mut Vec[u64], arch: u64) {
   hd_builtin(&mut out, "atomic_cas", "all");
   hd_builtin(&mut out, "atomic_wrap_add", "all");
   hd_builtin(&mut out, "smp_run", "kernel");
+  hd_builtin(&mut out, "thread_spawn", "hosted, stage1 only");
+  hd_builtin(&mut out, "thread_join", "hosted, stage1 only");
+  hd_builtin(&mut out, "par_each", "hosted, stage1 only");
+  hd_builtin(&mut out, "chan_new", "hosted, stage1 only");
+  hd_builtin(&mut out, "chan_clone", "hosted, stage1 only");
+  hd_builtin(&mut out, "chan_send", "hosted, stage1 only");
+  hd_builtin(&mut out, "chan_recv", "hosted, stage1 only");
+  hd_builtin(&mut out, "chan_len", "hosted, stage1 only");
+  hd_builtin(&mut out, "chan_drop", "hosted, stage1 only");
+  hd_builtin(&mut out, "share_new", "hosted, stage1 only");
+  hd_builtin(&mut out, "share_clone", "hosted, stage1 only");
+  hd_builtin(&mut out, "share_with", "hosted, stage1 only");
+  hd_builtin(&mut out, "share_drop", "hosted, stage1 only");
   hd_builtin(&mut out, "pt_borrow", "hosted, kernel");
   hd_builtin(&mut out, "pt_borrow_frame", "hosted, kernel");
   hd_builtin(&mut out, "vec_new", "all");
@@ -178,10 +203,21 @@ fn trusted_base(out: &mut Vec[u64], arch: u64) {
   hd_builtin(&mut out, "vec_swap", "all");
   hd_builtin(&mut out, "vec_free", "all");
   hd_builtin(&mut out, "vec_with", "all, stage1 only");
+  hd_builtin(&mut out, "vec_with_mut", "all, stage1 only");
   hd_builtin(&mut out, "host_net", "hosted, stage1 only");
+  hd_builtin(&mut out, "host_sys", "hosted, stage1 only");
   hd_builtin(&mut out, "host_sandbox", "hosted, stage1 only");
+  hd_builtin(&mut out, "host_own", "hosted, stage1 only");
+  hd_builtin(&mut out, "host_return", "hosted, stage1 only");
+  hd_builtin(&mut out, "host_spawn_err", "hosted, stage1 only");
+  hd_builtin(&mut out, "child_read_err_line", "hosted, stage1 only");
+  hd_builtin(&mut out, "child_kill", "hosted, stage1 only");
+  hd_builtin(&mut out, "child_fd", "hosted, stage1 only");
+  hd_builtin(&mut out, "child_try_read", "hosted, stage1 only");
+  hd_builtin(&mut out, "child_try_wait", "hosted, stage1 only");
   hd_builtin(&mut out, "stencil", "hosted, stage1 only");
   hd_builtin(&mut out, "code_call", "hosted, stage1 only");
+  hd_builtin(&mut out, "code_field", "hosted, stage1 only");
   hd_builtin(&mut out, "code_build", "hosted, stage1 only");
   hd_builtin(&mut out, "code_free", "hosted, stage1 only");
   let mut m = mono_new();
@@ -192,7 +228,9 @@ fn trusted_base(out: &mut Vec[u64], arch: u64) {
     let b = vec_get(c.bs, k);
     if slen(b.name) > 4 && sget(b.name, 0) == 102 && sget(b.name, 1) == 54 && sget(b.name, 2) == 52 && sget(b.name, 3) == 95 {
       hd_builtin(&mut out, b.name, "hosted, stage1 only");   // f64_*
-    } else if !hd_same(b.name, "host_net") && !hd_same(b.name, "code_build") && !hd_same(b.name, "code_free") && !hd_same(b.name, "host_sandbox") {
+    } else if slen(b.name) > 7 && sget(b.name, 0) == 115 && sget(b.name, 1) == 98 && sget(b.name, 2) == 121 && sget(b.name, 6) == 95 {
+      hd_builtin(&mut out, b.name, "hosted, stage1 only");   // sbytes_*
+    } else if !hd_same(b.name, "host_net") && !hd_same(b.name, "code_build") && !hd_same(b.name, "code_free") && !hd_same(b.name, "host_sys") && !hd_same(b.name, "host_sandbox") && !hd_same(b.name, "host_own") && !hd_same(b.name, "host_spawn_err") && !hd_same(b.name, "child_read_err_line") && !hd_same(b.name, "child_kill") && !hd_same(b.name, "child_fd") && !hd_same(b.name, "child_try_read") && !hd_same(b.name, "child_try_wait") && !hd_same(b.name, "host_return") {
       hd_builtin(&mut out, b.name, hd_avail(b.avail));
     }
     k = k + 1;

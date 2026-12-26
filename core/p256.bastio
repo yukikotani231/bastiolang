@@ -1,13 +1,15 @@
 // core/p256.bastio: ECDSA signatures over the curve P-256 (secp256r1) with
-// SHA-256, verification only (FIPS 186-4, RFC 6979 is for signing), for the
-// ecdsa_secp256r1_sha256 scheme of TLS 1.3 certificates.
+// SHA-256: verification for the ecdsa_secp256r1_sha256 scheme of TLS 1.3
+// certificates (FIPS 186-4), and public keys, ECDH and signing with a caller-drawn
+// nonce, for the Web Crypto API.
 //
 // What is proved: every access is in bounds, nothing leaks, and the numbers
 // the arithmetic works on have 16 limbs. Not proved: that the arithmetic is
 // right; the tests check signatures made by OpenSSL, many one-bit changes of
 // the signature, key and message being refused, and out-of-range values. The
-// code is not constant time and does not need to be: verification handles
-// only public values.
+// code is not constant time: verification handles only public values, but
+// key generation, ECDH and signing take secrets, so their running time depends
+// on them and they are for programs where nobody can measure it.
 //
 // A number is a `Vec[u64]` of 16 limbs of 16 bits, least significant first,
 // below 2^256. Products are built by doubling and adding, which is slow (a
@@ -28,7 +30,7 @@ fn p256_nib(c: u8) -> u64
 }
 
 /// Internal: the number 0.
-fn bn_zero() -> Vec[u64]
+fn p256_bn_zero() -> Vec[u64]
   ensures vlen(result) == 16
 {
   let mut r = vec_new[u64]();
@@ -43,7 +45,7 @@ fn bn_zero() -> Vec[u64]
 }
 
 /// Internal: a copy of `a`.
-fn bn_copy(a: &Vec[u64]) -> Vec[u64]
+fn p256_bn_copy(a: &Vec[u64]) -> Vec[u64]
   requires vlen(a) == 16
   ensures vlen(result) == 16
 {
@@ -59,21 +61,21 @@ fn bn_copy(a: &Vec[u64]) -> Vec[u64]
 }
 
 /// Internal: the number `v` (below 65536).
-fn bn_small(v: u64) -> Vec[u64]
+fn p256_bn_small(v: u64) -> Vec[u64]
   requires v < 65536
   ensures vlen(result) == 16
 {
-  let mut r = bn_zero();
+  let mut r = p256_bn_zero();
   vec_set(&mut r, 0, v);
   return r;
 }
 
 /// Internal: the number written as the 64 hex digits of `s`.
-fn bn_hex(s: Str) -> Vec[u64]
+fn p256_bn_hex(s: Str) -> Vec[u64]
   requires slen(s) == 64
   ensures vlen(result) == 16
 {
-  let mut r = bn_zero();
+  let mut r = p256_bn_zero();
   let mut i = 0;
   while i < 16
     invariant i <= 16 && vlen(r) == 16 && slen(s) == 64
@@ -87,11 +89,11 @@ fn bn_hex(s: Str) -> Vec[u64]
 }
 
 /// Internal: the big-endian number in the 32 bytes `b[at..at+32]`.
-fn bn_from_bytes(b: &Bytes, at: u64) -> Vec[u64]
+fn p256_bn_from_bytes(b: &Bytes, at: u64) -> Vec[u64]
   requires at + 32 <= blen(b) && at < 274877906944
   ensures vlen(result) == 16
 {
-  let mut r = bn_zero();
+  let mut r = p256_bn_zero();
   let mut i = 0;
   while i < 16
     invariant i <= 16 && vlen(r) == 16 && at + 32 <= blen(b)
@@ -105,7 +107,7 @@ fn bn_from_bytes(b: &Bytes, at: u64) -> Vec[u64]
 }
 
 /// Internal: whether `a >= b`.
-fn bn_ge(a: &Vec[u64], b: &Vec[u64]) -> bool
+fn p256_bn_ge(a: &Vec[u64], b: &Vec[u64]) -> bool
   requires vlen(a) == 16 && vlen(b) == 16
 {
   let mut k = 0;
@@ -122,7 +124,7 @@ fn bn_ge(a: &Vec[u64], b: &Vec[u64]) -> bool
 }
 
 /// Internal: whether `a == b`.
-fn bn_eq(a: &Vec[u64], b: &Vec[u64]) -> bool
+fn p256_bn_eq(a: &Vec[u64], b: &Vec[u64]) -> bool
   requires vlen(a) == 16 && vlen(b) == 16
 {
   let mut i = 0;
@@ -136,7 +138,7 @@ fn bn_eq(a: &Vec[u64], b: &Vec[u64]) -> bool
 }
 
 /// Internal: whether `a == 0`.
-fn bn_is_zero(a: &Vec[u64]) -> bool
+fn p256_bn_is_zero(a: &Vec[u64]) -> bool
   requires vlen(a) == 16
 {
   let mut i = 0;
@@ -150,7 +152,7 @@ fn bn_is_zero(a: &Vec[u64]) -> bool
 }
 
 /// Internal: `a + b` modulo 2^256, and in the 17th limb the carry.
-fn bn_add17(a: &Vec[u64], b: &Vec[u64]) -> Vec[u64]
+fn p256_bn_add17(a: &Vec[u64], b: &Vec[u64]) -> Vec[u64]
   requires vlen(a) == 16 && vlen(b) == 16
   ensures vlen(result) == 17
 {
@@ -170,12 +172,12 @@ fn bn_add17(a: &Vec[u64], b: &Vec[u64]) -> Vec[u64]
 }
 
 /// Internal: `a + b` modulo 2^256.
-fn bn_add_wrap(a: &Vec[u64], b: &Vec[u64]) -> Vec[u64]
+fn p256_bn_add_wrap(a: &Vec[u64], b: &Vec[u64]) -> Vec[u64]
   requires vlen(a) == 16 && vlen(b) == 16
   ensures vlen(result) == 16
 {
-  let s = bn_add17(a, b);
-  let mut r = bn_zero();
+  let s = p256_bn_add17(a, b);
+  let mut r = p256_bn_zero();
   let mut i = 0;
   while i < 16
     invariant i <= 16 && vlen(r) == 16 && vlen(s) == 17
@@ -188,11 +190,11 @@ fn bn_add_wrap(a: &Vec[u64], b: &Vec[u64]) -> Vec[u64]
 }
 
 /// Internal: `a - b` modulo 2^256.
-fn bn_sub_wrap(a: &Vec[u64], b: &Vec[u64]) -> Vec[u64]
+fn p256_bn_sub_wrap(a: &Vec[u64], b: &Vec[u64]) -> Vec[u64]
   requires vlen(a) == 16 && vlen(b) == 16
   ensures vlen(result) == 16
 {
-  let mut r = bn_zero();
+  let mut r = p256_bn_zero();
   let mut borrow = 0;
   let mut i = 0;
   while i < 16
@@ -220,8 +222,8 @@ fn mod_add(a: &Vec[u64], b: &Vec[u64], m: &Modulus) -> Vec[u64]
   requires vlen(a) == 16 && vlen(b) == 16 && mod_ok(m)
   ensures vlen(result) == 16
 {
-  let s = bn_add17(a, b);
-  let mut low = bn_zero();
+  let s = p256_bn_add17(a, b);
+  let mut low = p256_bn_zero();
   let mut i = 0;
   while i < 16
     invariant i <= 16 && vlen(low) == 16 && vlen(s) == 17
@@ -229,10 +231,10 @@ fn mod_add(a: &Vec[u64], b: &Vec[u64], m: &Modulus) -> Vec[u64]
     vec_set(&mut low, i, vec_get(s, i));
     i = i + 1;
   }
-  let over = vec_get(s, 16) > 0 || bn_ge(low, m.m);
+  let over = vec_get(s, 16) > 0 || p256_bn_ge(low, m.m);
   vec_free(s);
   if over {
-    let r = bn_sub_wrap(low, m.m);
+    let r = p256_bn_sub_wrap(low, m.m);
     vec_free(low);
     return r;
   }
@@ -244,15 +246,15 @@ fn mod_sub(a: &Vec[u64], b: &Vec[u64], m: &Modulus) -> Vec[u64]
   requires vlen(a) == 16 && vlen(b) == 16 && mod_ok(m)
   ensures vlen(result) == 16
 {
-  let d = bn_sub_wrap(a, b);
-  if bn_ge(a, b) { return d; }
-  let r = bn_add_wrap(d, m.m);
+  let d = p256_bn_sub_wrap(a, b);
+  if p256_bn_ge(a, b) { return d; }
+  let r = p256_bn_add_wrap(d, m.m);
   vec_free(d);
   return r;
 }
 
 /// Internal: bit `i` of `a` (0 or 1).
-fn bn_bit(a: &Vec[u64], i: u64) -> u64
+fn p256_bn_bit(a: &Vec[u64], i: u64) -> u64
   requires vlen(a) == 16 && i < 256
   ensures result <= 1
 {
@@ -308,7 +310,7 @@ fn mont_mul(a: &Vec[u64], b: &Vec[u64], m: &Modulus) -> Vec[u64]
     vec_set(&mut t, 17, 0);
     i = i + 1;
   }
-  let mut low = bn_zero();
+  let mut low = p256_bn_zero();
   i = 0;
   while i < 16
     invariant i <= 16 && vlen(low) == 16 && vlen(t) == 18
@@ -316,10 +318,10 @@ fn mont_mul(a: &Vec[u64], b: &Vec[u64], m: &Modulus) -> Vec[u64]
     vec_set(&mut low, i, vec_get(t, i));
     i = i + 1;
   }
-  let over = vec_get(t, 16) > 0 || bn_ge(low, m.m);
+  let over = vec_get(t, 16) > 0 || p256_bn_ge(low, m.m);
   vec_free(t);
   if over {
-    let r = bn_sub_wrap(low, m.m);
+    let r = p256_bn_sub_wrap(low, m.m);
     vec_free(low);
     return r;
   }
@@ -354,8 +356,8 @@ fn mod_new(m: Vec[u64]) -> Modulus
   }
   let minv = wrap_sub(65536, inv) & 65535;
   // 2^512 modulo m: 1 doubled 512 times (m is a prime well above 2).
-  let mut r2 = bn_small(1);
-  let mut stub = Modulus { m: m, r2: bn_zero(), minv: minv };
+  let mut r2 = p256_bn_small(1);
+  let mut stub = Modulus { m: m, r2: p256_bn_zero(), minv: minv };
   k = 0;
   while k < 512
     invariant k <= 512 && vlen(r2) == 16 && mod_ok(stub)
@@ -381,7 +383,7 @@ fn mod_pow(a: &Vec[u64], e: &Vec[u64], m: &Modulus) -> Vec[u64]
   requires vlen(a) == 16 && vlen(e) == 16 && mod_ok(m)
   ensures vlen(result) == 16
 {
-  let mut r = bn_small(1);
+  let mut r = p256_bn_small(1);
   let mut k = 0;
   while k < 256
     invariant k <= 256 && vlen(r) == 16 && vlen(a) == 16 && vlen(e) == 16 && mod_ok(m)
@@ -389,7 +391,7 @@ fn mod_pow(a: &Vec[u64], e: &Vec[u64], m: &Modulus) -> Vec[u64]
     let sq = mod_mul(r, r, m);
     vec_free(r);
     r = sq;
-    if bn_bit(e, 255 - k) == 1 {
+    if p256_bn_bit(e, 255 - k) == 1 {
       let p = mod_mul(r, a, m);
       vec_free(r);
       r = p;
@@ -404,8 +406,8 @@ fn mod_inv(a: &Vec[u64], m: &Modulus) -> Vec[u64]
   requires vlen(a) == 16 && mod_ok(m)
   ensures vlen(result) == 16
 {
-  let two = bn_small(2);
-  let e = bn_sub_wrap(m.m, two);
+  let two = p256_bn_small(2);
+  let e = p256_bn_sub_wrap(m.m, two);
   let r = mod_pow(a, e, m);
   vec_free(e);
   vec_free(two);
@@ -427,7 +429,7 @@ fn p256_free(q: P256Point) {
 fn p256_infinity() -> P256Point
   ensures vlen(result.x) == 16 && vlen(result.y) == 16 && vlen(result.z) == 16
 {
-  return P256Point { x: bn_small(1), y: bn_small(1), z: bn_zero() };
+  return P256Point { x: p256_bn_small(1), y: p256_bn_small(1), z: p256_bn_zero() };
 }
 
 /// Internal: a copy of `q`.
@@ -435,7 +437,7 @@ fn p256_copy(q: &P256Point) -> P256Point
   requires vlen(q.x) == 16 && vlen(q.y) == 16 && vlen(q.z) == 16
   ensures vlen(result.x) == 16 && vlen(result.y) == 16 && vlen(result.z) == 16
 {
-  return P256Point { x: bn_copy(q.x), y: bn_copy(q.y), z: bn_copy(q.z) };
+  return P256Point { x: p256_bn_copy(q.x), y: p256_bn_copy(q.y), z: p256_bn_copy(q.z) };
 }
 
 /// Internal: `a * a` modulo `p`.
@@ -451,7 +453,7 @@ fn p256_double(q: &P256Point, p: &Modulus) -> P256Point
   requires vlen(q.x) == 16 && vlen(q.y) == 16 && vlen(q.z) == 16 && mod_ok(p)
   ensures vlen(result.x) == 16 && vlen(result.y) == 16 && vlen(result.z) == 16
 {
-  if bn_is_zero(q.z) { return p256_infinity(); }
+  if p256_bn_is_zero(q.z) { return p256_infinity(); }
   let delta = p256_sq(q.z, p);
   let gamma = p256_sq(q.y, p);
   let beta = mod_mul(q.x, gamma, p);
@@ -506,8 +508,8 @@ fn p256_add(q1: &P256Point, q2: &P256Point, p: &Modulus) -> P256Point
   requires vlen(q2.x) == 16 && vlen(q2.y) == 16 && vlen(q2.z) == 16 && mod_ok(p)
   ensures vlen(result.x) == 16 && vlen(result.y) == 16 && vlen(result.z) == 16
 {
-  if bn_is_zero(q1.z) { return p256_copy(q2); }
-  if bn_is_zero(q2.z) { return p256_copy(q1); }
+  if p256_bn_is_zero(q1.z) { return p256_copy(q2); }
+  if p256_bn_is_zero(q2.z) { return p256_copy(q1); }
   let z1z1 = p256_sq(q1.z, p);
   let z2z2 = p256_sq(q2.z, p);
   let u1 = mod_mul(q1.x, z2z2, p);
@@ -519,8 +521,8 @@ fn p256_add(q1: &P256Point, q2: &P256Point, p: &Modulus) -> P256Point
   let h = mod_sub(u2, u1, p);
   let r = mod_sub(s2, s1, p);
   let mut out = p256_infinity();
-  if bn_is_zero(h) {
-    if bn_is_zero(r) {
+  if p256_bn_is_zero(h) {
+    if p256_bn_is_zero(r) {
       p256_free(out);
       out = p256_double(q1, p);
     }
@@ -579,7 +581,7 @@ fn p256_mul(k: &Vec[u64], q: &P256Point, p: &Modulus) -> P256Point
     let d = p256_double(r, p);
     p256_free(r);
     r = d;
-    if bn_bit(k, 255 - i) == 1 {
+    if p256_bn_bit(k, 255 - i) == 1 {
       let s = p256_add(r, q, p);
       p256_free(r);
       r = s;
@@ -594,8 +596,8 @@ fn p256_mul(k: &Vec[u64], q: &P256Point, p: &Modulus) -> P256Point
 fn p256_on_curve(x: &Vec[u64], y: &Vec[u64], p: &Modulus) -> bool
   requires vlen(x) == 16 && vlen(y) == 16 && mod_ok(p)
 {
-  if bn_ge(x, p.m) || bn_ge(y, p.m) { return false; }
-  let b = bn_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b");
+  if p256_bn_ge(x, p.m) || p256_bn_ge(y, p.m) { return false; }
+  let b = p256_bn_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b");
   let lhs = p256_sq(y, p);
   let x2 = p256_sq(x, p);
   let x3 = mod_mul(x2, x, p);
@@ -603,7 +605,7 @@ fn p256_on_curve(x: &Vec[u64], y: &Vec[u64], p: &Modulus) -> bool
   let t2 = mod_sub(t1, x, p);
   let t3 = mod_sub(t2, x, p);
   let rhs = mod_add(t3, b, p);
-  let same = bn_eq(lhs, rhs);
+  let same = p256_bn_eq(lhs, rhs);
   vec_free(rhs);
   vec_free(t3);
   vec_free(t2);
@@ -648,37 +650,37 @@ fn p256_der_uint(sig: &Bytes, start: u64, end: u64) -> Option[Bytes]
 fn p256_verify_numbers(qx: &Vec[u64], qy: &Vec[u64], e: &Vec[u64], r: &Vec[u64], s: &Vec[u64]) -> bool
   requires vlen(qx) == 16 && vlen(qy) == 16 && vlen(e) == 16 && vlen(r) == 16 && vlen(s) == 16
 {
-  let p = mod_new(bn_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"));
-  let n = mod_new(bn_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"));
+  let p = mod_new(p256_bn_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"));
+  let n = mod_new(p256_bn_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"));
   let mut ok = false;
-  if !bn_is_zero(r) && !bn_ge(r, n.m) && !bn_is_zero(s) && !bn_ge(s, n.m) && p256_on_curve(qx, qy, p) {
-    let mut e1 = bn_copy(e);
-    if bn_ge(e1, n.m) {
-      let d = bn_sub_wrap(e1, n.m);
+  if !p256_bn_is_zero(r) && !p256_bn_ge(r, n.m) && !p256_bn_is_zero(s) && !p256_bn_ge(s, n.m) && p256_on_curve(qx, qy, p) {
+    let mut e1 = p256_bn_copy(e);
+    if p256_bn_ge(e1, n.m) {
+      let d = p256_bn_sub_wrap(e1, n.m);
       vec_free(e1);
       e1 = d;
     }
     let w = mod_inv(s, n);
     let u1 = mod_mul(e1, w, n);
     let u2 = mod_mul(r, w, n);
-    let gx = bn_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296");
-    let gy = bn_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
-    let g = P256Point { x: gx, y: gy, z: bn_small(1) };
-    let q = P256Point { x: bn_copy(qx), y: bn_copy(qy), z: bn_small(1) };
+    let gx = p256_bn_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296");
+    let gy = p256_bn_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
+    let g = P256Point { x: gx, y: gy, z: p256_bn_small(1) };
+    let q = P256Point { x: p256_bn_copy(qx), y: p256_bn_copy(qy), z: p256_bn_small(1) };
     let a = p256_mul(u1, g, p);
     let b = p256_mul(u2, q, p);
     let sum = p256_add(a, b, p);
-    if !bn_is_zero(sum.z) {
+    if !p256_bn_is_zero(sum.z) {
       let zi = mod_inv(sum.z, p);
       let zi2 = p256_sq(zi, p);
       let ax = mod_mul(sum.x, zi2, p);
-      let mut v = bn_copy(ax);
-      if bn_ge(v, n.m) {
-        let d2 = bn_sub_wrap(v, n.m);
+      let mut v = p256_bn_copy(ax);
+      if p256_bn_ge(v, n.m) {
+        let d2 = p256_bn_sub_wrap(v, n.m);
         vec_free(v);
         v = d2;
       }
-      ok = bn_eq(v, r);
+      ok = p256_bn_eq(v, r);
       vec_free(v);
       vec_free(ax);
       vec_free(zi2);
@@ -712,7 +714,7 @@ fn p256_hash_number(d: &Bytes) -> Vec[u64]
   } else {
     bytes_copy_span(&mut buf, 32 - n, d, 0, n);
   }
-  let e = bn_from_bytes(buf, 0);
+  let e = p256_bn_from_bytes(buf, 0);
   bfree(buf);
   return e;
 }
@@ -758,10 +760,10 @@ fn ecdsa_p256_verify_digest(pubkey: &Bytes, digest: &Bytes, sig: &Bytes) -> bool
                     },
                     Option::Some(sb) => {
                       let e = p256_hash_number(digest);
-                      let r = bn_from_bytes(rb, 0);
-                      let s = bn_from_bytes(sb, 0);
-                      let qx = bn_from_bytes(pubkey, 1);
-                      let qy = bn_from_bytes(pubkey, 33);
+                      let r = p256_bn_from_bytes(rb, 0);
+                      let s = p256_bn_from_bytes(sb, 0);
+                      let qx = p256_bn_from_bytes(pubkey, 1);
+                      let qy = p256_bn_from_bytes(pubkey, 33);
                       let ok = p256_verify_numbers(qx, qy, e, r, s);
                       vec_free(qy);
                       vec_free(qx);
@@ -806,4 +808,239 @@ fn ecdsa_p256_verify(pubkey: &Bytes, msg: &Bytes, sig: &Bytes) -> bool
   let ok = ecdsa_p256_verify_digest(pubkey, digest, sig);
   bfree(digest);
   return ok;
+}
+
+/// Internal: writes the number `a` as 32 big-endian bytes at `out[at..at+32]`.
+fn p256_bn_put(a: &Vec[u64], out: &mut Bytes, at: u64)
+  requires vlen(a) == 16 && at + 32 <= blen(out) && at < 274877906944
+  ensures blen(out) == blen(old(out))
+{
+  let mut i = 0;
+  while i < 16
+    invariant i <= 16 && vlen(a) == 16 && at + 32 <= blen(out) && blen(out) == blen(old(out))
+  {
+    let v = vec_get(a, i);
+    bset(&mut out, at + 30 - 2 * i, cast[u8]((v >> 8) & 255));
+    bset(&mut out, at + 31 - 2 * i, cast[u8](v & 255));
+    i = i + 1;
+  }
+}
+
+/// Internal: the affine coordinates of `q` as 32 bytes of x and 32 bytes of
+/// y, or None for the point at infinity.
+fn p256_affine(q: &P256Point, p: &Modulus) -> Option[Bytes]
+  requires vlen(q.x) == 16 && vlen(q.y) == 16 && vlen(q.z) == 16 && mod_ok(p)
+  ensures result is Option::Some ==> blen(result.Some) == 64
+{
+  if p256_bn_is_zero(q.z) { return Option[Bytes]::None; }
+  let zi = mod_inv(q.z, p);
+  let zi2 = p256_sq(zi, p);
+  let zi3 = mod_mul(zi2, zi, p);
+  let x = mod_mul(q.x, zi2, p);
+  let y = mod_mul(q.y, zi3, p);
+  let mut out = balloc(64);
+  p256_bn_put(x, &mut out, 0);
+  p256_bn_put(y, &mut out, 32);
+  vec_free(y);
+  vec_free(x);
+  vec_free(zi3);
+  vec_free(zi2);
+  vec_free(zi);
+  return Option[Bytes]::Some(out);
+}
+
+/// Internal: the base point of the curve.
+fn p256_base() -> P256Point
+  ensures vlen(result.x) == 16 && vlen(result.y) == 16 && vlen(result.z) == 16
+{
+  return P256Point { x: p256_bn_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"), y: p256_bn_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"), z: p256_bn_small(1) };
+}
+
+/// The public key for the private key `d` on the curve P-256: the 65 bytes of an
+/// uncompressed point (0x04, x, y). `d` is a 32-byte big-endian number that
+/// must be in 1..n-1, else the result is None. Not constant time: the time
+/// taken depends on the key, so use it only where nobody can measure it.
+/// ```
+/// let d = balloc(32);
+/// let r = ecdsa_p256_public_key(d);
+/// bfree(d);
+/// match r {
+///   Option::None => { },
+///   Option::Some(k) => { bfree(k); },
+/// }
+/// ```
+fn ecdsa_p256_public_key(d: &Bytes) -> Option[Bytes]
+  requires blen(d) < 274877906944
+  ensures result is Option::Some ==> blen(result.Some) == 65
+{
+  if blen(d) != 32 { return Option[Bytes]::None; }
+  let p = mod_new(p256_bn_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"));
+  let n = mod_new(p256_bn_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"));
+  let dn = p256_bn_from_bytes(d, 0);
+  if p256_bn_is_zero(dn) || p256_bn_ge(dn, n.m) {
+    vec_free(dn);
+    mod_free(n);
+    mod_free(p);
+    return Option[Bytes]::None;
+  }
+  let g = p256_base();
+  let q = p256_mul(dn, g, p);
+  let aff = p256_affine(q, p);
+  p256_free(q);
+  p256_free(g);
+  vec_free(dn);
+  mod_free(n);
+  mod_free(p);
+  match aff {
+    Option::None => { return Option[Bytes]::None; },
+    Option::Some(xy) => {
+      let mut out = balloc(65);
+      bset(&mut out, 0, 4);
+      bytes_copy_span(&mut out, 1, xy, 0, 64);
+      bfree(xy);
+      return Option[Bytes]::Some(out);
+    },
+  }
+}
+
+/// The shared secret of ECDH on the curve P-256: the 32-byte x coordinate of
+/// the private key `d` times the point `peer` (65 bytes, 0x04, x, y). The
+/// result is None when `d` is not in 1..n-1 or `peer` is not on the curve.
+/// Not constant time, as `ecdsa_p256_public_key`.
+/// ```
+/// let d = balloc(32);
+/// let peer = balloc(65);
+/// let r = ecdh_p256(d, peer);
+/// bfree(peer);
+/// bfree(d);
+/// match r {
+///   Option::None => { },
+///   Option::Some(k) => { bfree(k); },
+/// }
+/// ```
+fn ecdh_p256(d: &Bytes, peer: &Bytes) -> Option[Bytes]
+  requires blen(d) < 274877906944 && blen(peer) < 274877906944
+  ensures result is Option::Some ==> blen(result.Some) == 32
+{
+  if blen(d) != 32 || blen(peer) != 65 || bget(peer, 0) != 4 { return Option[Bytes]::None; }
+  let p = mod_new(p256_bn_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"));
+  let n = mod_new(p256_bn_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"));
+  let dn = p256_bn_from_bytes(d, 0);
+  let qx = p256_bn_from_bytes(peer, 1);
+  let qy = p256_bn_from_bytes(peer, 33);
+  if p256_bn_is_zero(dn) || p256_bn_ge(dn, n.m) || !p256_on_curve(qx, qy, p) {
+    vec_free(qy);
+    vec_free(qx);
+    vec_free(dn);
+    mod_free(n);
+    mod_free(p);
+    return Option[Bytes]::None;
+  }
+  let q = P256Point { x: qx, y: qy, z: p256_bn_small(1) };
+  let r = p256_mul(dn, q, p);
+  let aff = p256_affine(r, p);
+  p256_free(r);
+  p256_free(q);
+  vec_free(dn);
+  mod_free(n);
+  mod_free(p);
+  match aff {
+    Option::None => { return Option[Bytes]::None; },
+    Option::Some(xy) => {
+      let mut out = balloc(32);
+      bytes_copy_span(&mut out, 0, xy, 0, 32);
+      bfree(xy);
+      return Option[Bytes]::Some(out);
+    },
+  }
+}
+
+/// An ECDSA signature on the curve P-256 of the message whose digest is `digest`
+/// (cut to its leftmost 32 bytes when longer), with the private key `d` and
+/// the nonce `k`: the 64 bytes of r then s. `d` and `k` are 32-byte big-endian
+/// numbers; the nonce must be secret, uniformly random in 1..n-1 and used
+/// once, or the key leaks. The result is None when `d` or `k` is not in 1..n-1
+/// or when r or s comes out 0 (the caller then draws another `k`). Not
+/// constant time, as `ecdsa_p256_public_key`.
+/// ```
+/// let d = balloc(32);
+/// let k = balloc(32);
+/// let digest = balloc(32);
+/// let r = ecdsa_p256_sign_digest(d, digest, k);
+/// bfree(digest);
+/// bfree(k);
+/// bfree(d);
+/// match r {
+///   Option::None => { },
+///   Option::Some(s) => { bfree(s); },
+/// }
+/// ```
+fn ecdsa_p256_sign_digest(d: &Bytes, digest: &Bytes, k: &Bytes) -> Option[Bytes]
+  requires blen(d) < 274877906944 && blen(digest) < 274877906944 && blen(k) < 274877906944
+  ensures result is Option::Some ==> blen(result.Some) == 64
+{
+  if blen(d) != 32 || blen(k) != 32 { return Option[Bytes]::None; }
+  let p = mod_new(p256_bn_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"));
+  let n = mod_new(p256_bn_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"));
+  let dn = p256_bn_from_bytes(d, 0);
+  let kn = p256_bn_from_bytes(k, 0);
+  if p256_bn_is_zero(dn) || p256_bn_ge(dn, n.m) || p256_bn_is_zero(kn) || p256_bn_ge(kn, n.m) {
+    vec_free(kn);
+    vec_free(dn);
+    mod_free(n);
+    mod_free(p);
+    return Option[Bytes]::None;
+  }
+  let g = p256_base();
+  let q = p256_mul(kn, g, p);
+  let aff = p256_affine(q, p);
+  p256_free(q);
+  p256_free(g);
+  match aff {
+    Option::None => {
+      vec_free(kn);
+      vec_free(dn);
+      mod_free(n);
+      mod_free(p);
+      return Option[Bytes]::None;
+    },
+    Option::Some(xy) => {
+      let mut r = p256_bn_from_bytes(xy, 0);
+      bfree(xy);
+      if p256_bn_ge(r, n.m) {
+        let r2 = p256_bn_sub_wrap(r, n.m);
+        vec_free(r);
+        r = r2;
+      }
+      let mut e = p256_hash_number(digest);
+      if p256_bn_ge(e, n.m) {
+        let e2 = p256_bn_sub_wrap(e, n.m);
+        vec_free(e);
+        e = e2;
+      }
+      let rd = mod_mul(r, dn, n);
+      let sum = mod_add(e, rd, n);
+      let ki = mod_inv(kn, n);
+      let s = mod_mul(ki, sum, n);
+      let mut out = balloc(64);
+      p256_bn_put(r, &mut out, 0);
+      p256_bn_put(s, &mut out, 32);
+      let bad = p256_bn_is_zero(r) || p256_bn_is_zero(s);
+      vec_free(s);
+      vec_free(ki);
+      vec_free(sum);
+      vec_free(rd);
+      vec_free(e);
+      vec_free(r);
+      vec_free(kn);
+      vec_free(dn);
+      mod_free(n);
+      mod_free(p);
+      if bad {
+        bfree(out);
+        return Option[Bytes]::None;
+      }
+      return Option[Bytes]::Some(out);
+    },
+  }
 }

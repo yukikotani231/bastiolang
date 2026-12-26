@@ -48,14 +48,17 @@ struct Cg {
   env: u64,
   target: u64,
   /// The architecture (`ARCH_*`), set by the driver after `cg_new`.
-  arch: u64
+  arch: u64,
+  /// `--ref-params`, set by the driver: a shared borrow of a struct or enum
+  /// is passed by address (see `cg_is_refagg`).
+  refs: bool
 }
 
 fn cg_new(target: u64) -> Cg {
   return Cg {
     out: vec_new[u64](), body: vec_new[u64](), pool: vec_new[u64](), smp: vec_new[u64](), nsmp: 0,
     vecs: vec_new[u64](), boxed: vec_new[u64](), blobs: vec_new[u64](),
-    vars: vec_new[CgVar](), mutp: vec_new[CgVar](), tmps: 0, env: 0, target: target, arch: ARCH_X86_64
+    vars: vec_new[CgVar](), mutp: vec_new[CgVar](), tmps: 0, env: 0, target: target, arch: ARCH_X86_64, refs: false
   };
 }
 
@@ -288,10 +291,14 @@ fn cg_tyname(g: &mut Cg, m: &Mono, p: &Parser, t: u64, mode: u64) {
   else if k == TY_LEASE { cg_tn(&mut g, "Lease", mode); }
   else if k == TY_SHARED { cg_tn(&mut g, "Shared", mode); }
   else if k == TY_DIRTY { cg_tn(&mut g, "Dirty", mode); }
+  else if k == TY_SBYTES { cg_tn(&mut g, "SharedBytes", mode); }
   else if k == TY_STRUCT || k == TY_ENUM { cg_instname(&mut g, m, p, x.a, mode); }
   else if k == TY_BOX { cg_tn(&mut g, "Box[", mode); cg_tyname(&mut g, m, p, x.a, mode); cg_tn(&mut g, "]", mode); }
   else if k == TY_VEC { cg_tn(&mut g, "Vec[", mode); cg_tyname(&mut g, m, p, x.a, mode); cg_tn(&mut g, "]", mode); }
   else if k == TY_LOCK { cg_tn(&mut g, "Lock[", mode); cg_tyname(&mut g, m, p, x.a, mode); cg_tn(&mut g, "]", mode); }
+  else if k == TY_THREAD { cg_tn(&mut g, "Thread[", mode); cg_tyname(&mut g, m, p, x.a, mode); cg_tn(&mut g, "]", mode); }
+  else if k == TY_CHAN { cg_tn(&mut g, "Chan[", mode); cg_tyname(&mut g, m, p, x.a, mode); cg_tn(&mut g, "]", mode); }
+  else if k == TY_SHARE { cg_tn(&mut g, "Share[", mode); cg_tyname(&mut g, m, p, x.a, mode); cg_tn(&mut g, "]", mode); }
   else if k == TY_ATOMIC { cg_tn(&mut g, "Atomic[", mode); cg_tyname(&mut g, m, p, x.a, mode); cg_tn(&mut g, "]", mode); }
   else if k == TY_REF { cg_tn(&mut g, "&", mode); cg_tyname(&mut g, m, p, x.a, mode); }
   else if k == TY_MUTREF { cg_tn(&mut g, "&mut ", mode); cg_tyname(&mut g, m, p, x.a, mode); }
@@ -351,6 +358,14 @@ fn cg_cty(g: &mut Cg, m: &Mono, p: &Parser, t: u64) {
   else if k == TY_LEASE { cg_t(&mut g, "bst_lease"); }
   else if k == TY_SHARED { cg_t(&mut g, "bst_frame"); }
   else if k == TY_DIRTY { cg_t(&mut g, "bst_frame"); }
+  // A handle: the block holding the count of handles, the length and the bytes.
+  else if k == TY_SBYTES { cg_t(&mut g, "struct bst_shb *"); }
+  // The thread block: its pthread_t, the result, then the arguments.
+  else if k == TY_THREAD { cg_t(&mut g, "void *"); }
+  // A handle to the queue: its count of handles, its mutex and the elements.
+  else if k == TY_CHAN { cg_t(&mut g, "struct bst_chan *"); }
+  // The value, with the count of handles 16 bytes before it (bst_share_alloc).
+  else if k == TY_SHARE { cg_cty(&mut g, m, p, x.a); cg_t(&mut g, " *"); }
   else if k == TY_STRUCT { cg_t(&mut g, "bst_s_"); cg_instname(&mut g, m, p, x.a, CG_CID); }
   else if k == TY_ENUM { cg_t(&mut g, "bst_e_"); cg_instname(&mut g, m, p, x.a, CG_CID); }
   else if k == TY_BOX { cg_cty(&mut g, m, p, x.a); cg_t(&mut g, " *"); }
@@ -615,7 +630,7 @@ fn cg_type_of(g: &Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64, inst: u64) 
         let t = cg_type_of(g, c, &mut m, p, a0, 0);
         return inner_t(m, t);
       }
-      if name_is(p, i, "vec_with") {
+      if name_is(p, i, "vec_with") || name_is(p, i, "vec_with_mut") {
         let fnode = node_at(p.nodes, cg_arg(p, i, 2));
         let x = plain_inst(&mut m, plain_fn(p, fnode.s, fnode.e));
         return cg_ret_ty(&mut m, p, x);
@@ -659,6 +674,54 @@ fn cg_type_of(g: &Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64, inst: u64) 
       }
       if name_is(p, i, "smp_run") {
         return c.tunit;
+      }
+      if name_is(p, i, "thread_spawn") {
+        let fnode = node_at(p.nodes, a0);
+        let x = plain_inst(&mut m, plain_fn(p, fnode.s, fnode.e));
+        let r = cg_ret_ty(&mut m, p, x);
+        return intern(&mut m, p, TY_THREAD, r);
+      }
+      if name_is(p, i, "thread_join") {
+        let t = cg_type_of(g, c, &mut m, p, a0, 0);
+        return inner_t(m, t);
+      }
+      if name_is(p, i, "par_each") {
+        return c.tunit;
+      }
+      if is_share_builtin(p, n.s, n.e) {
+        if name_is(p, i, "share_with") {
+          let fnode = node_at(p.nodes, cg_arg(p, i, 1));
+          let x = plain_inst(&mut m, plain_fn(p, fnode.s, fnode.e));
+          return cg_ret_ty(&mut m, p, x);
+        }
+        let t = base_t(m, cg_type_of(g, c, &mut m, p, a0, 0));
+        if name_is(p, i, "share_new") {
+          return intern(&mut m, p, TY_SHARE, t);
+        }
+        if name_is(p, i, "share_clone") {
+          return t;
+        }
+        return intern(&mut m, p, TY_VEC, inner_t(m, t));
+      }
+      if is_chan_builtin(p, n.s, n.e) {
+        let t = cg_type_of(g, c, &mut m, p, a0, 0);
+        let bt = base_t(m, t);
+        if name_is(p, i, "chan_new") {
+          return intern(&mut m, p, TY_CHAN, inner_t(m, bt));
+        }
+        if name_is(p, i, "chan_clone") {
+          return bt;
+        }
+        if name_is(p, i, "chan_drop") {
+          return intern(&mut m, p, TY_VEC, inner_t(m, bt));
+        }
+        if name_is(p, i, "chan_send") {
+          return c.tunit;
+        }
+        if name_is(p, i, "chan_recv") {
+          return c.tbool;
+        }
+        return c.tu64;
       }
       if is_pt_borrow_builtin(p, n.s, n.e) {
         let fnode = node_at(p.nodes, cg_arg(p, i, 2));
@@ -1198,6 +1261,9 @@ fn cg_call(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64, inst: u64)
     if name_is(p, i, "vec_with") {
       return cg_vec_with(&mut g, c, &mut m, p, i);
     }
+    if name_is(p, i, "vec_with_mut") {
+      return cg_vec_with_mut(&mut g, c, &mut m, p, i);
+    }
     if is_vec_builtin(p, n.s, n.e) {
       return cg_vec_call(&mut g, c, &mut m, p, i);
     }
@@ -1238,20 +1304,37 @@ fn cg_call(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64, inst: u64)
     if name_is(p, i, "smp_run") {
       return cg_smp_run(&mut g, c, &mut m, p, i);
     }
+    if name_is(p, i, "par_each") {
+      return cg_par_each(&mut g, c, &mut m, p, i);
+    }
+    if name_is(p, i, "thread_spawn") {
+      return cg_thread_spawn(&mut g, c, &mut m, p, i);
+    }
+    if name_is(p, i, "thread_join") {
+      return cg_thread_join(&mut g, c, &mut m, p, i);
+    }
+    if is_chan_builtin(p, n.s, n.e) {
+      return cg_chan(&mut g, c, &mut m, p, i);
+    }
+    if is_share_builtin(p, n.s, n.e) {
+      return cg_share(&mut g, c, &mut m, p, i);
+    }
     if is_pt_borrow_builtin(p, n.s, n.e) {
       return cg_pt_borrow(&mut g, c, &mut m, p, i);
     }
     if name_is(p, i, "stencil") {
       return cg_stencil(&mut g, c, &mut m, p, i);
     }
+    if name_is(p, i, "code_field") {
+      return cg_code_field(&mut g, c, p, i);
+    }
   }
   let xs = cg_args_of(p, i);
   let mut vals = vec_new[CgSp]();
   let pre = cg_operands(&mut g, c, &mut m, p, xs, true, &mut vals);
-  vec_free(xs);
   let a0 = sp_at(vals, 0);
   let a1 = sp_at(vals, 1);
-  let start = cg_mark(g);
+  let mut start = cg_mark(g);
   if inst == 0 && (name_is(p, i, "len") || name_is(p, i, "slen") || name_is(p, i, "blen")) {
     cg_sp(&mut g, a0);
     cg_t(&mut g, ".len");
@@ -1266,6 +1349,15 @@ fn cg_call(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64, inst: u64)
     cg_t(&mut g, ".data[");
     cg_sp(&mut g, a1);
     cg_t(&mut g, "])");
+  } else if inst == 0 && name_is(p, i, "host_own") {
+    // A Host is a token with no data: the owned one is the same token.
+    cg_t(&mut g, "((bst_host)");
+    cg_sp(&mut g, a0);
+    cg_t(&mut g, ")");
+  } else if inst == 0 && name_is(p, i, "host_return") {
+    cg_t(&mut g, "((void)");
+    cg_sp(&mut g, a0);
+    cg_t(&mut g, ")");
   } else if inst == 0 && (bs_index(c, p, n.s, n.e) != 0 || name_is(p, i, "code_call")) {
     cg_t(&mut g, "bst_");
     cg_src(&mut g, p, n.s, n.e);
@@ -1274,12 +1366,28 @@ fn cg_call(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64, inst: u64)
     cg_t(&mut g, ")");
   } else {
     let x = cg_callee(&mut m, p, i, inst);
+    let xi = inst_at(m, x);
+    let ps = fn_params(&mut m, p, xi.def, x);
+    let mut j = 0;
+    while j < vec_len(vals) && j < vec_len(ps) {
+      if cg_is_refagg(g, m, u_at(ps, j)) {
+        let an = node_at(p.nodes, u_at(xs, j));
+        let w = an.kind == E_VAR || an.kind == E_FIELD;
+        let sp = cg_ref_arg(&mut g, m, p, u_at(ps, j), sp_at(vals, j), w);
+        vec_set(&mut vals, j, sp);
+      }
+      j = j + 1;
+    }
+    vec_free(ps);
+    // The wrapped arguments are complete; the call starts here.
+    start = cg_mark(g);
     cg_fname(&mut g, m, p, x);
     cg_t(&mut g, "(");
     cg_list(&mut g, vals);
     cg_t(&mut g, ")");
   }
   vec_free(vals);
+  vec_free(xs);
   let e = cg_span(g, start);
   return cg_seq(&mut g, pre, e);
 }
@@ -1303,21 +1411,96 @@ fn cg_vec_with(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgS
   let mut vals = vec_new[CgSp]();
   let pre = cg_operands(&mut g, c, &mut m, p, xs, true, &mut vals);
   vec_free(xs);
+  let xi = inst_at(m, x);
+  let ps = fn_params(&mut m, p, xi.def, x);
+  // The element: a C value, so a shared borrow of a struct takes a copy.
+  let mut elem = CgSp { s: 0, n: 0 };
+  if vec_len(ps) > 0 {
+    let st = cg_mark(g);
+    cg_t(&mut g, "bst_vec_get_");
+    cg_tyname(&mut g, m, p, el, CG_HELPER);
+    cg_t(&mut g, "(");
+    cg_sp(&mut g, sp_at(vals, 0));
+    cg_t(&mut g, ", ");
+    cg_sp(&mut g, sp_at(vals, 1));
+    cg_t(&mut g, ")");
+    let ge = cg_span(g, st);
+    elem = cg_ref_arg(&mut g, m, p, u_at(ps, 0), ge, false);
+  }
+  let mut rest = vec_new[CgSp]();
+  let mut q = 1;
+  while cg_add(q, 1) < vec_len(vals) {
+    let w = cg_ref_arg(&mut g, m, p, u_at(ps, q), sp_at(vals, cg_add(q, 1)), true);
+    vec_push(&mut rest, w);
+    q = cg_add(q, 1);
+  }
+  vec_free(ps);
   let start = cg_mark(g);
   cg_fname(&mut g, m, p, x);
-  cg_t(&mut g, "(bst_vec_get_");
-  cg_tyname(&mut g, m, p, el, CG_HELPER);
   cg_t(&mut g, "(");
-  cg_sp(&mut g, sp_at(vals, 0));
-  cg_t(&mut g, ", ");
-  cg_sp(&mut g, sp_at(vals, 1));
-  cg_t(&mut g, ")");
-  let mut j = 2;
-  while j < vec_len(vals) {
+  cg_sp(&mut g, elem);
+  q = 0;
+  while q < vec_len(rest) {
     cg_t(&mut g, ", ");
-    cg_sp(&mut g, sp_at(vals, j));
-    j = j + 1;
+    cg_sp(&mut g, sp_at(rest, q));
+    q = q + 1;
   }
+  vec_free(rest);
+  cg_t(&mut g, ")");
+  vec_free(vals);
+  let e = cg_span(g, start);
+  return cg_seq(&mut g, pre, e);
+}
+
+/// `vec_with_mut(&mut v, i, f, args..)`: `f` gets a pointer to the element in
+/// the vector's own storage, so what it writes stays there.
+fn cg_vec_with_mut(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp {
+  let n = node_at(p.nodes, i);
+  let fnode = node_at(p.nodes, cg_arg(p, i, 2));
+  let x = plain_inst(&mut m, plain_fn(p, fnode.s, fnode.e));
+  let el = cg_vec_elem(g, c, &mut m, p, n.a);
+  cg_note(&mut g.vecs, el);
+  let mut xs = vec_new[u64]();
+  vec_push(&mut xs, n.a);
+  vec_push(&mut xs, cg_arg(p, i, 1));
+  let mut a = cg_arg(p, i, 3);
+  while a != 0 {
+    vec_push(&mut xs, a);
+    a = next_of(p, a);
+  }
+  let mut vals = vec_new[CgSp]();
+  let pre = cg_operands(&mut g, c, &mut m, p, xs, true, &mut vals);
+  vec_free(xs);
+  let xi = inst_at(m, x);
+  let ps = fn_params(&mut m, p, xi.def, x);
+  // The element's C type, written before the span that uses it starts.
+  let s1 = cg_mark(g);
+  cg_cty(&mut g, m, p, el);
+  let ct = cg_span(g, s1);
+  let mut rest = vec_new[CgSp]();
+  let mut q = 1;
+  while cg_add(q, 1) < vec_len(vals) {
+    let w = cg_ref_arg(&mut g, m, p, u_at(ps, q), sp_at(vals, cg_add(q, 1)), true);
+    vec_push(&mut rest, w);
+    q = cg_add(q, 1);
+  }
+  vec_free(ps);
+  let start = cg_mark(g);
+  cg_fname(&mut g, m, p, x);
+  cg_t(&mut g, "(&((");
+  cg_sp(&mut g, ct);
+  cg_t(&mut g, " *)(");
+  cg_sp(&mut g, sp_at(vals, 0));
+  cg_t(&mut g, ")->data)[");
+  cg_sp(&mut g, sp_at(vals, 1));
+  cg_t(&mut g, "]");
+  q = 0;
+  while q < vec_len(rest) {
+    cg_t(&mut g, ", ");
+    cg_sp(&mut g, sp_at(rest, q));
+    q = q + 1;
+  }
+  vec_free(rest);
   cg_t(&mut g, ")");
   vec_free(vals);
   let e = cg_span(g, start);
@@ -1620,13 +1803,66 @@ fn cg_lock(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp {
 }
 
 /// `T` or `T *` for a parameter of type `pt`.
+/// Is `pt` a shared borrow of a struct or enum? Those are passed by address
+/// (`const T *`), not copied: a big struct would otherwise be copied at every
+/// call. The borrow rules mean the pointee cannot change during the call.
+fn cg_is_refagg(g: &Cg, m: &Mono, pt: u64) -> bool {
+  if !g.refs || kind_t(m, pt) != TY_REF {
+    return false;
+  }
+  let k = kind_t(m, inner_t(m, pt));
+  return k == TY_STRUCT || k == TY_ENUM;
+}
+
 fn cg_param_cty(g: &mut Cg, m: &Mono, p: &Parser, pt: u64) {
   if kind_t(m, pt) == TY_MUTREF {
+    cg_cty(&mut g, m, p, inner_t(m, pt));
+    cg_t(&mut g, " *");
+  } else if cg_is_refagg(g, m, pt) {
+    cg_t(&mut g, "const ");
     cg_cty(&mut g, m, p, inner_t(m, pt));
     cg_t(&mut g, " *");
   } else {
     cg_cty(&mut g, m, p, pt);
   }
+}
+
+/// Writes argument `e` for a parameter of type `pt` into the text being
+/// built: as is, or for a shared borrow of a struct or enum a pointer to a
+/// copy (see `cg_ref_arg` for the address of a place).
+fn cg_emit_ref_arg(g: &mut Cg, m: &Mono, p: &Parser, pt: u64, e: CgSp) {
+  if cg_is_refagg(g, m, pt) {
+    cg_t(&mut g, "((");
+    cg_cty(&mut g, m, p, inner_t(m, pt));
+    cg_t(&mut g, "[1]){ ");
+    cg_sp(&mut g, e);
+    cg_t(&mut g, " })");
+  } else {
+    cg_sp(&mut g, e);
+  }
+}
+
+/// Argument `e` for a parameter of type `pt`: unchanged, or for a shared
+/// borrow of a struct or enum its address. `place` says `e` is an lvalue; any
+/// other value is first put in a one-element compound literal (one copy, as
+/// before).
+fn cg_ref_arg(g: &mut Cg, m: &Mono, p: &Parser, pt: u64, e: CgSp, place: bool) -> CgSp {
+  if !cg_is_refagg(g, m, pt) {
+    return e;
+  }
+  let start = cg_mark(g);
+  if place {
+    cg_t(&mut g, "(&(");
+    cg_sp(&mut g, e);
+    cg_t(&mut g, "))");
+  } else {
+    cg_t(&mut g, "((");
+    cg_cty(&mut g, m, p, inner_t(m, pt));
+    cg_t(&mut g, "[1]){ ");
+    cg_sp(&mut g, e);
+    cg_t(&mut g, " })");
+  }
+  return cg_span(g, start);
 }
 
 fn cg_locked(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp {
@@ -1665,7 +1901,7 @@ fn cg_locked(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp 
     cg_t(&mut g, "_");
     cg_n(&mut g, j);
     cg_t(&mut g, " = ");
-    cg_sp(&mut g, sp_at(es, j));
+    cg_emit_ref_arg(&mut g, m, p, u_at(ps, cg_add(j, 1)), sp_at(es, j));
     cg_t(&mut g, ";");
     j = j + 1;
   }
@@ -1755,7 +1991,7 @@ fn cg_pt_borrow(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> Cg
     cg_t(&mut g, "_");
     cg_n(&mut g, j);
     cg_t(&mut g, " = ");
-    cg_sp(&mut g, sp_at(es, j));
+    cg_emit_ref_arg(&mut g, m, p, u_at(ps, cg_add(j, 1)), sp_at(es, j));
     cg_t(&mut g, ";");
     j = j + 1;
   }
@@ -1842,6 +2078,9 @@ fn cg_smp_run(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp
         cg_t(&mut g, "&mmu");
       }
     } else {
+      if cg_is_refagg(g, m, pt) {
+        cg_t(&mut g, "&");
+      }
       cg_t(&mut g, "a->a");
       cg_n(&mut g, j);
     }
@@ -1895,6 +2134,9 @@ fn cg_smp_run(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp
     if kind_t(m, u_at(ps, j)) == TY_MUTREF {
       cg_sp(&mut g, sp_at(es, j));
     } else {
+      if cg_is_refagg(g, m, u_at(ps, j)) {
+        cg_t(&mut g, "&");
+      }
       cg_t(&mut g, "sa_");
       cg_n(&mut g, k);
       cg_t(&mut g, ".a");
@@ -1905,6 +2147,428 @@ fn cg_smp_run(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp
   cg_t(&mut g, "); bst_mmu_settle(); bst_platform_smp_join(); })");
   vec_free(es);
   vec_free(ps);
+  return cg_span(g, start);
+}
+
+/// `par_each(&mut v, f, args..)`: a block with a pointer to the elements
+/// and the other arguments, and a body that calls `f` on element `k`;
+/// `bst_par_run` hands the indices out to the threads.
+fn cg_par_each(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp {
+  let n = node_at(p.nodes, i);
+  let fnode = node_at(p.nodes, cg_arg(p, i, 1));
+  let x = plain_inst(&mut m, plain_fn(p, fnode.s, fnode.e));
+  let el = cg_vec_elem(g, c, &mut m, p, n.a);
+  cg_note(&mut g.vecs, el);
+  let k = g.nsmp;
+  g.nsmp = cg_add(k, 1);
+  let mut xs = vec_new[u64]();
+  vec_push(&mut xs, n.a);
+  let mut a = cg_arg(p, i, 2);
+  while a != 0 {
+    vec_push(&mut xs, a);
+    a = next_of(p, a);
+  }
+  let mut vals = vec_new[CgSp]();
+  let pre = cg_operands(&mut g, c, &mut m, p, xs, true, &mut vals);
+  vec_free(xs);
+  let xi = inst_at(m, x);
+  let ps = fn_params(&mut m, p, xi.def, x);
+  let mut rest = vec_new[CgSp]();
+  let mut q = 1;
+  while q < vec_len(vals) && q < vec_len(ps) {
+    let w = cg_ref_arg(&mut g, m, p, u_at(ps, q), sp_at(vals, q), true);
+    vec_push(&mut rest, w);
+    q = cg_add(q, 1);
+  }
+  // The block and the body.
+  let s1 = cg_mark(g);
+  cg_t(&mut g, "struct bst_par_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, " { ");
+  cg_cty(&mut g, m, p, el);
+  cg_t(&mut g, " *d;");
+  let mut j = 1;
+  while j < vec_len(ps) {
+    cg_t(&mut g, " ");
+    cg_param_cty(&mut g, m, p, u_at(ps, j));
+    cg_t(&mut g, " a");
+    cg_n(&mut g, j);
+    cg_t(&mut g, ";");
+    j = cg_add(j, 1);
+  }
+  cg_t(&mut g, " };\nstatic void bst_par_body_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, "(void *q, uint64_t k) { struct bst_par_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, " *a = q; ");
+  cg_fname(&mut g, m, p, x);
+  cg_t(&mut g, "(&a->d[k]");
+  j = 1;
+  while j < vec_len(ps) {
+    cg_t(&mut g, ", a->a");
+    cg_n(&mut g, j);
+    j = cg_add(j, 1);
+  }
+  cg_t(&mut g, "); }\n");
+  let def = cg_span(g, s1);
+  let mut b = vec_new[u64]();
+  cg_copy(g, def, &mut b);
+  let mut z = 0;
+  while z < vec_len(b) {
+    vec_push(&mut g.smp, u_at(b, z));
+    z = z + 1;
+  }
+  vec_free(b);
+  vec_free(ps);
+  // The call: fill the block, run the body on every index.
+  let start = cg_mark(g);
+  cg_t(&mut g, "({ struct bst_par_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, " bst_pa_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, "; bst_pa_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, ".d = (void *)(");
+  cg_sp(&mut g, sp_at(vals, 0));
+  cg_t(&mut g, ")->data; ");
+  j = 0;
+  while j < vec_len(rest) {
+    cg_t(&mut g, "bst_pa_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, ".a");
+    cg_n(&mut g, cg_add(j, 1));
+    cg_t(&mut g, " = ");
+    cg_sp(&mut g, sp_at(rest, j));
+    cg_t(&mut g, "; ");
+    j = cg_add(j, 1);
+  }
+  cg_t(&mut g, "bst_par_run((");
+  cg_sp(&mut g, sp_at(vals, 0));
+  cg_t(&mut g, ")->len, bst_par_body_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, ", &bst_pa_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, "); })");
+  vec_free(rest);
+  vec_free(vals);
+  let e = cg_span(g, start);
+  return cg_seq(&mut g, pre, e);
+}
+
+/// `thread_spawn(f, args..)`: a block on the heap holds the thread's
+/// pthread_t, then the result, then the arguments (every one moved in), and
+/// a thunk the new thread runs calls `f` on them. The `Thread` is the
+/// block's address. The result comes right after the pthread_t in every
+/// block, so `thread_join` finds it whichever call started the thread.
+fn cg_thread_spawn(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp {
+  let fnode = node_at(p.nodes, cg_arg(p, i, 0));
+  let x = plain_inst(&mut m, plain_fn(p, fnode.s, fnode.e));
+  let xi = inst_at(m, x);
+  let ps = fn_params(&mut m, p, xi.def, x);
+  let r = cg_ret_ty(&mut m, p, x);
+  let unit = kind_t(m, r) == TY_UNIT;
+  let k = g.nsmp;
+  g.nsmp = cg_add(k, 1);
+  let mut xs = vec_new[u64]();
+  let mut a = cg_arg(p, i, 1);
+  while a != 0 {
+    vec_push(&mut xs, a);
+    a = next_of(p, a);
+  }
+  let mut vals = vec_new[CgSp]();
+  let pre = cg_operands(&mut g, c, &mut m, p, xs, true, &mut vals);
+  // The block and the thunk.
+  let s1 = cg_mark(g);
+  cg_t(&mut g, "struct bst_spawn_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, " { pthread_t t;");
+  if !unit {
+    cg_t(&mut g, " ");
+    cg_cty(&mut g, m, p, r);
+    cg_t(&mut g, " r;");
+  }
+  let mut j = 0;
+  while j < vec_len(ps) {
+    cg_t(&mut g, " ");
+    cg_cty(&mut g, m, p, u_at(ps, j));
+    cg_t(&mut g, " a");
+    cg_n(&mut g, j);
+    cg_t(&mut g, ";");
+    j = j + 1;
+  }
+  cg_t(&mut g, " };\nstatic void *bst_spawn_thunk_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, "(void *q) { struct bst_spawn_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, " *a = q; ");
+  if !unit {
+    cg_t(&mut g, "a->r = ");
+  }
+  cg_fname(&mut g, m, p, x);
+  cg_t(&mut g, "(");
+  j = 0;
+  while j < vec_len(ps) {
+    if j > 0 {
+      cg_t(&mut g, ", ");
+    }
+    cg_t(&mut g, "a->a");
+    cg_n(&mut g, j);
+    j = j + 1;
+  }
+  cg_t(&mut g, "); return 0; }\n");
+  let def = cg_span(g, s1);
+  let mut b = vec_new[u64]();
+  cg_copy(g, def, &mut b);
+  let mut q = 0;
+  while q < vec_len(b) {
+    vec_push(&mut g.smp, u_at(b, q));
+    q = q + 1;
+  }
+  vec_free(b);
+  // The call: fill the block, start the thread.
+  let start = cg_mark(g);
+  cg_t(&mut g, "({ struct bst_spawn_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, " *bst_sp_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, " = bst_thread_block(sizeof(struct bst_spawn_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, ")); ");
+  j = 0;
+  while j < vec_len(vals) {
+    cg_t(&mut g, "bst_sp_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, "->a");
+    cg_n(&mut g, j);
+    cg_t(&mut g, " = ");
+    cg_sp(&mut g, sp_at(vals, j));
+    cg_t(&mut g, "; ");
+    j = j + 1;
+  }
+  cg_t(&mut g, "bst_thread_start(&bst_sp_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, "->t, bst_spawn_thunk_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, ", bst_sp_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, "); (void *)bst_sp_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, "; })");
+  let e = cg_span(g, start);
+  vec_free(vals);
+  vec_free(xs);
+  vec_free(ps);
+  return cg_seq(&mut g, pre, e);
+}
+
+/// The channel builtins: the prelude's queue works on elements of any size,
+/// so each call passes `sizeof(T)`, and a sent value goes through a
+/// temporary whose address the queue copies from.
+fn cg_chan(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp {
+  let n = node_at(p.nodes, i);
+  let t0 = base_t(m, cg_type_of(g, c, &mut m, p, n.a, 0));
+  let el = inner_t(m, t0);
+  let s1 = cg_mark(g);
+  cg_t(&mut g, "sizeof(");
+  cg_cty(&mut g, m, p, el);
+  cg_t(&mut g, ")");
+  let size = cg_span(g, s1);
+  let xs = cg_args_of(p, i);
+  let mut vals = vec_new[CgSp]();
+  let pre = cg_operands(&mut g, c, &mut m, p, xs, true, &mut vals);
+  let start = cg_mark(g);
+  if name_is(p, i, "chan_send") {
+    let k = cg_tmp(&mut g);
+    cg_t(&mut g, "({ ");
+    cg_cty(&mut g, m, p, el);
+    cg_t(&mut g, " cx_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, " = ");
+    cg_sp(&mut g, sp_at(vals, 1));
+    cg_t(&mut g, "; bst_chan_send(");
+    cg_sp(&mut g, sp_at(vals, 0));
+    cg_t(&mut g, ", &cx_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, ", ");
+    cg_sp(&mut g, size);
+    cg_t(&mut g, "); })");
+  } else {
+    cg_t(&mut g, "bst_");
+    cg_src(&mut g, p, n.s, n.e);
+    cg_t(&mut g, "(");
+    cg_list(&mut g, vals);
+    if !name_is(p, i, "chan_clone") && !name_is(p, i, "chan_len") {
+      cg_t(&mut g, ", ");
+      cg_sp(&mut g, size);
+    }
+    cg_t(&mut g, ")");
+  }
+  vec_free(vals);
+  vec_free(xs);
+  let e = cg_span(g, start);
+  return cg_seq(&mut g, pre, e);
+}
+
+/// The `Share` builtins. A `Share[T]` points to the value; the count of
+/// handles is 16 bytes before it (`bst_share_alloc`). The value is written
+/// once, before the handle can reach another thread, and only read after.
+fn cg_share(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp {
+  let n = node_at(p.nodes, i);
+  if name_is(p, i, "share_with") {
+    let fnode = node_at(p.nodes, cg_arg(p, i, 1));
+    let x = plain_inst(&mut m, plain_fn(p, fnode.s, fnode.e));
+    let mut xs = vec_new[u64]();
+    vec_push(&mut xs, n.a);
+    let mut a = cg_arg(p, i, 2);
+    while a != 0 {
+      vec_push(&mut xs, a);
+      a = next_of(p, a);
+    }
+    let mut vals = vec_new[CgSp]();
+    let pre = cg_operands(&mut g, c, &mut m, p, xs, true, &mut vals);
+    let xi = inst_at(m, x);
+    let ps = fn_params(&mut m, p, xi.def, x);
+    let st = cg_mark(g);
+    cg_t(&mut g, "(*");
+    cg_sp(&mut g, sp_at(vals, 0));
+    cg_t(&mut g, ")");
+    let ge = cg_span(g, st);
+    let elem = cg_ref_arg(&mut g, m, p, u_at(ps, 0), ge, true);
+    let mut rest = vec_new[CgSp]();
+    let mut q = 1;
+    while q < vec_len(vals) && q < vec_len(ps) {
+      let an = node_at(p.nodes, u_at(xs, q));
+      let pl = an.kind == E_VAR || an.kind == E_FIELD || pre.n != 0;
+      let w = cg_ref_arg(&mut g, m, p, u_at(ps, q), sp_at(vals, q), pl);
+      vec_push(&mut rest, w);
+      q = cg_add(q, 1);
+    }
+    vec_free(ps);
+    vec_free(xs);
+    let start = cg_mark(g);
+    cg_fname(&mut g, m, p, x);
+    cg_t(&mut g, "(");
+    cg_sp(&mut g, elem);
+    q = 0;
+    while q < vec_len(rest) {
+      cg_t(&mut g, ", ");
+      cg_sp(&mut g, sp_at(rest, q));
+      q = q + 1;
+    }
+    cg_t(&mut g, ")");
+    vec_free(rest);
+    vec_free(vals);
+    let e = cg_span(g, start);
+    return cg_seq(&mut g, pre, e);
+  }
+  let t0 = base_t(m, cg_type_of(g, c, &mut m, p, n.a, 0));
+  let mut el = t0;
+  if !name_is(p, i, "share_new") {
+    el = inner_t(m, t0);
+  }
+  let s1 = cg_mark(g);
+  cg_cty(&mut g, m, p, el);
+  let ct = cg_span(g, s1);
+  let e0 = cg_expr(&mut g, c, &mut m, p, n.a, 0);
+  let k = cg_tmp(&mut g);
+  let start = cg_mark(g);
+  if name_is(p, i, "share_clone") {
+    cg_t(&mut g, "((");
+    cg_sp(&mut g, ct);
+    cg_t(&mut g, " *)bst_share_clone(");
+    cg_sp(&mut g, e0);
+    cg_t(&mut g, "))");
+  } else if name_is(p, i, "share_new") {
+    cg_t(&mut g, "({ ");
+    cg_sp(&mut g, ct);
+    cg_t(&mut g, " sv_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, " = ");
+    cg_sp(&mut g, e0);
+    cg_t(&mut g, "; ");
+    cg_sp(&mut g, ct);
+    cg_t(&mut g, " *sp_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, " = bst_share_alloc(sizeof(");
+    cg_sp(&mut g, ct);
+    cg_t(&mut g, ")); *sp_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, " = sv_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, "; sp_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, "; })");
+  } else {
+    // share_drop: the value in a vector of one if this was the last handle.
+    cg_t(&mut g, "({ ");
+    cg_sp(&mut g, ct);
+    cg_t(&mut g, " *sp_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, " = ");
+    cg_sp(&mut g, e0);
+    cg_t(&mut g, "; bst_vec sr_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, " = { 0, 0, 0 }; if (bst_share_release(sp_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, ")) { sr_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, ".data = bst_regrow(0, 0, (sizeof(");
+    cg_sp(&mut g, ct);
+    cg_t(&mut g, ") + 7) / 8); *(");
+    cg_sp(&mut g, ct);
+    cg_t(&mut g, " *)sr_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, ".data = *sp_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, "; sr_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, ".len = sr_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, ".cap = 1; bst_share_free(sp_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, "); } sr_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, "; })");
+  }
+  let e = cg_span(g, start);
+  return e;
+}
+
+/// `thread_join(t)`: waits for the thread, takes the result out of its
+/// block and frees the block.
+fn cg_thread_join(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp {
+  let n = node_at(p.nodes, i);
+  let t = cg_type_of(g, c, &mut m, p, n.a, 0);
+  let r = inner_t(m, t);
+  let e = cg_expr(&mut g, c, &mut m, p, n.a, 0);
+  let k = g.nsmp;
+  g.nsmp = cg_add(k, 1);
+  let start = cg_mark(g);
+  cg_t(&mut g, "({ void *bst_th_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, " = ");
+  cg_sp(&mut g, e);
+  cg_t(&mut g, "; bst_thread_wait(bst_th_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, "); ");
+  if kind_t(m, r) == TY_UNIT {
+    cg_t(&mut g, "free(bst_th_");
+    cg_n(&mut g, k);
+    cg_t(&mut g, "); })");
+    return cg_span(g, start);
+  }
+  cg_cty(&mut g, m, p, r);
+  cg_t(&mut g, " bst_tr_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, " = ((struct { pthread_t t; ");
+  cg_cty(&mut g, m, p, r);
+  cg_t(&mut g, " r; } *)bst_th_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, ")->r; free(bst_th_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, "); bst_tr_");
+  cg_n(&mut g, k);
+  cg_t(&mut g, "; })");
   return cg_span(g, start);
 }
 
@@ -2119,6 +2783,9 @@ fn cg_proto(g: &mut Cg, m: &mut Mono, p: &Parser, x: u64) {
     if kind_t(m, pt) == TY_MUTREF {
       cg_cty(&mut g, m, p, inner_t(m, pt));
       cg_t(&mut g, " *v_");
+    } else if cg_is_refagg(g, m, pt) {
+      cg_param_cty(&mut g, m, p, pt);
+      cg_t(&mut g, "v_");
     } else {
       cg_cty(&mut g, m, p, pt);
       cg_t(&mut g, " v_");
@@ -2147,7 +2814,7 @@ fn cg_fn(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, x: u64) {
   while q != 0 {
     let qn = node_at(p.nodes, q);
     let pt = conv(&mut m, p, qn.a, x, q);
-    if kind_t(m, pt) == TY_MUTREF {
+    if kind_t(m, pt) == TY_MUTREF || cg_is_refagg(g, m, pt) {
       vec_push(&mut g.mutp, CgVar { s: qn.s, e: qn.e, ty: pt });
     }
     cg_bind(&mut g, qn.s, qn.e, base_t(m, pt));
@@ -2471,6 +3138,9 @@ fn cg_export(g: &mut Cg, m: &mut Mono, p: &Parser, x: u64) {
       cg_src(&mut g, p, qn.s, qn.e);
       cg_t(&mut g, " }");
     } else {
+      if cg_is_refagg(g, m, pt) {
+        cg_t(&mut g, "&");
+      }
       cg_src(&mut g, p, qn.s, qn.e);
     }
     q = qn.next;
@@ -2632,6 +3302,95 @@ fn cg_stencil_tab(g: &mut Cg, c: &Checker, m: &Mono, p: &Parser) {
   cg_to_out(&mut g, start);
 }
 
+/// The field tables `code_build` reads: for each field `code_field(...)`
+/// named, in the order of the numbers, its offset in the context struct, and
+/// four words about its elements: the size of an element, the offset of the
+/// member in it, the kind (0 a `Vec[u64]`, 1 a `Vec[S]`, 2 a `Vec[u64]`
+/// member, 3 a scalar member, 4 a `u64` field of the context itself) and the size of a scalar member.
+fn cg_field_tab(g: &mut Cg, c: &Checker, m: &Mono, p: &Parser) {
+  let start = cg_mark(g);
+  cg_t(&mut g, "#define BST_NFIELDS UINT64_C(");
+  cg_n(&mut g, vec_len(c.code_fields) / CF_W);
+  cg_t(&mut g, ")\nstatic const uint64_t bst_field_tab[] = {");
+  let mut k = 0;
+  while k < vec_len(c.code_fields) {
+    if k > 0 {
+      cg_t(&mut g, ",");
+    }
+    cg_t(&mut g, " offsetof(struct bst_s_");
+    cg_instname(&mut g, m, p, inner_t(m, c.stencil_ctx), CG_CID);
+    cg_t(&mut g, ", ");
+    cg_src(&mut g, p, cf_at(c, k), cf_at(c, k + 1));
+    cg_t(&mut g, ")");
+    k = k + CF_W;
+  }
+  if k == 0 {
+    cg_t(&mut g, " 0");
+  }
+  cg_t(&mut g, " };\nstatic const uint64_t bst_field_ext[] = {");
+  k = 0;
+  while k < vec_len(c.code_fields) {
+    if k > 0 {
+      cg_t(&mut g, ",");
+    }
+    let kind = cf_at(c, k + 6);
+    if kind == 0 {
+      cg_t(&mut g, " 8, 0, 0, 0");
+    } else if kind == 4 {
+      cg_t(&mut g, " 8, 0, 4, 0");
+    } else {
+      cg_t(&mut g, " sizeof(struct bst_s_");
+      cg_instname(&mut g, m, p, cf_at(c, k + 5), CG_CID);
+      cg_t(&mut g, ")");
+      if cf_at(c, k + 3) == 0 {
+        cg_t(&mut g, ", 0, 1, 0");
+      } else {
+        cg_t(&mut g, ", offsetof(struct bst_s_");
+        cg_instname(&mut g, m, p, cf_at(c, k + 5), CG_CID);
+        cg_t(&mut g, ", ");
+        cg_src(&mut g, p, cf_at(c, k + 3), cf_at(c, k + 4));
+        if kind == 2 {
+          cg_t(&mut g, "), 2, 0");
+        } else {
+          cg_t(&mut g, "), 3, sizeof(((struct bst_s_");
+          cg_instname(&mut g, m, p, cf_at(c, k + 5), CG_CID);
+          cg_t(&mut g, " *)0)->");
+          cg_src(&mut g, p, cf_at(c, k + 3), cf_at(c, k + 4));
+          cg_t(&mut g, ")");
+        }
+      }
+    }
+    k = k + CF_W;
+  }
+  if k == 0 {
+    cg_t(&mut g, " 0");
+  }
+  cg_t(&mut g, " };\n");
+  cg_to_out(&mut g, start);
+}
+
+/// `code_field(...)`: the field's number in the field table, a constant.
+fn cg_code_field(g: &mut Cg, c: &Checker, p: &Parser, i: u64) -> CgSp {
+  let n = node_at(p.nodes, i);
+  let an = node_at(p.nodes, n.a);
+  let mut ms = 0;
+  let mut me = 0;
+  if an.next != 0 {
+    let mn = node_at(p.nodes, an.next);
+    ms = mn.s;
+    me = mn.e;
+  }
+  let mut k = 0;
+  while k < vec_len(c.code_fields) && !cf_same(c, p, k, cf_path_start(p, n.a), an.e, ms, me) {
+    k = k + CF_W;
+  }
+  let start = cg_mark(g);
+  cg_t(&mut g, "UINT64_C(");
+  cg_n(&mut g, k / CF_W);
+  cg_t(&mut g, ")");
+  return cg_span(g, start);
+}
+
 /// `stencil(f)`: f's number in the stencil table, a constant.
 fn cg_stencil(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser, i: u64) -> CgSp {
   let n = node_at(p.nodes, i);
@@ -2664,6 +3423,19 @@ fn cg_program(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser) {
   if g.target == TARGET_HOSTED && cg_calls(g.body, "bst_f64_") {
     cg_part(&mut g.out, PART_F64);
   }
+  if g.target == TARGET_HOSTED && cg_calls(g.body, "bst_host_sys(") {
+    cg_part(&mut g.out, PART_SYS);
+  }
+  let child_async = g.target == TARGET_HOSTED && (cg_calls(g.body, "bst_child_fd(") || cg_calls(g.body, "bst_child_try_read(") || cg_calls(g.body, "bst_child_try_wait("));
+  if g.target == TARGET_HOSTED && (child_async || cg_calls(g.body, "bst_host_spawn_err(") || cg_calls(g.body, "bst_child_read_err_line(") || cg_calls(g.body, "bst_child_kill(")) {
+    cg_part(&mut g.out, PART_SPAWN_ERR);
+  }
+  if child_async {
+    cg_part(&mut g.out, PART_CHILD_ASYNC);
+  }
+  if g.target == TARGET_HOSTED && (cg_calls(g.body, "bst_thread_") || cg_calls(g.body, "bst_sbytes_") || cg_calls(g.body, "bst_chan_") || cg_calls(g.body, "bst_share_") || cg_calls(g.body, "bst_par_run(")) {
+    cg_part(&mut g.out, PART_THREAD);
+  }
   let code = g.target == TARGET_HOSTED && cg_calls(g.body, "bst_code_");
   if code {
     cg_part(&mut g.out, PART_CODE);
@@ -2681,6 +3453,7 @@ fn cg_program(g: &mut Cg, c: &Checker, m: &mut Mono, p: &Parser) {
   }
   if code {
     cg_stencil_tab(&mut g, c, m, p);
+    cg_field_tab(&mut g, c, m, p);
   }
   k = 0;
   while k < vec_len(g.smp) {

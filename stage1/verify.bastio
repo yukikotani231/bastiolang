@@ -542,6 +542,7 @@ fn push_ty(v: &mut Vr, m: &Mono, p: &Parser, t: u64) {
   else if k == TY_LEASE { push_str(&mut v, "Lease"); }
   else if k == TY_SHARED { push_str(&mut v, "Shared"); }
   else if k == TY_DIRTY { push_str(&mut v, "Dirty"); }
+  else if k == TY_SBYTES { push_str(&mut v, "SharedBytes"); }
   else if k == TY_U8 { push_str(&mut v, "u8"); }
   else if k == TY_U16 { push_str(&mut v, "u16"); }
   else if k == TY_U32 { push_str(&mut v, "u32"); }
@@ -551,6 +552,9 @@ fn push_ty(v: &mut Vr, m: &Mono, p: &Parser, t: u64) {
   else if k == TY_I64 { push_str(&mut v, "i64"); }
   else if k == TY_STRUCT || k == TY_ENUM { push_inst(&mut v, m, p, x.a); }
   else if k == TY_BOX { push_str(&mut v, "Box["); push_ty(&mut v, m, p, x.a); push_str(&mut v, "]"); }
+  else if k == TY_THREAD { push_str(&mut v, "Thread["); push_ty(&mut v, m, p, x.a); push_str(&mut v, "]"); }
+  else if k == TY_CHAN { push_str(&mut v, "Chan["); push_ty(&mut v, m, p, x.a); push_str(&mut v, "]"); }
+  else if k == TY_SHARE { push_str(&mut v, "Share["); push_ty(&mut v, m, p, x.a); push_str(&mut v, "]"); }
   else if k == TY_VEC { push_str(&mut v, "Vec["); push_ty(&mut v, m, p, x.a); push_str(&mut v, "]"); }
   else if k == TY_REF { push_str(&mut v, "&"); push_ty(&mut v, m, p, x.a); }
   else if k == TY_MUTREF { push_str(&mut v, "&mut "); push_ty(&mut v, m, p, x.a); }
@@ -967,7 +971,9 @@ fn states_invariants(m: &Mono, p: &Parser, b: u64, none: &Vec[u64]) -> bool {
     || block_mentions_count(m, p, b, "lock_end", none) || block_mentions_count(m, p, b, "atomic_new", none)
     || block_mentions_count(m, p, b, "atomic_load", none) || block_mentions_count(m, p, b, "atomic_store", none)
     || block_mentions_count(m, p, b, "atomic_swap", none) || block_mentions_count(m, p, b, "atomic_cas", none)
-    || block_mentions_count(m, p, b, "atomic_wrap_add", none) || block_mentions_count(m, p, b, "atomic_end", none);
+    || block_mentions_count(m, p, b, "atomic_wrap_add", none) || block_mentions_count(m, p, b, "atomic_end", none)
+    || block_mentions_count(m, p, b, "share_new", none) || block_mentions_count(m, p, b, "share_with", none)
+    || block_mentions_count(m, p, b, "par_each", none);
 }
 
 /// (lambda ((q Int)) body)
@@ -1569,7 +1575,7 @@ fn term(v: &Vr, x: u64) -> u64 {
 fn obj_fields(k: u64) -> u64 {
   if k == TY_PT { return 5; }
   if k == TY_POOL { return 2; }
-  if k == TY_FRAME || k == TY_MMU || k == TY_PORTS || k == TY_MMIOSPACE || k == TY_DMA || k == TY_SHARED || k == TY_DIRTY { return 1; }
+  if k == TY_FRAME || k == TY_MMU || k == TY_PORTS || k == TY_MMIOSPACE || k == TY_DMA || k == TY_SHARED || k == TY_DIRTY || k == TY_SBYTES { return 1; }
   if k == TY_PORTIO || k == TY_MMIO { return 2; }
   return 0;
 }
@@ -2200,6 +2206,10 @@ fn list_text(v: &mut Vr, p: &Parser, head: u64) -> u64 {
 // ---- Fresh values ----
 
 fn fresh_field(v: &mut Vr, tk: u64, j: u64, hint: u64) -> u64 {
+  if tk == TY_SBYTES {
+    let h = cat_str(&mut v, hint, "_len");
+    return fresh_int(&mut v, h, v.t_zero, v.t_allocmax);
+  }
   if tk == TY_PT && j == 2 {
     let h = cat_str(&mut v, hint, "_used");
     return fresh_array(&mut v, h, SO_BOOL);
@@ -2262,7 +2272,7 @@ fn fresh_field(v: &mut Vr, tk: u64, j: u64, hint: u64) -> u64 {
 /// Ghost fields a loop keeps when only builtins that never change them
 /// change the object (a page table keeps its id and level).
 fn kept_by_builtins(tk: u64, j: u64) -> bool {
-  return ((tk == TY_FRAME || tk == TY_PT || tk == TY_DMA || tk == TY_SHARED || tk == TY_DIRTY) && j == 0) || (tk == TY_PT && (j == 1 || j == 3)) || (tk == TY_POOL && j == 1)
+  return ((tk == TY_FRAME || tk == TY_PT || tk == TY_DMA || tk == TY_SHARED || tk == TY_DIRTY || tk == TY_SBYTES) && j == 0) || (tk == TY_PT && (j == 1 || j == 3)) || (tk == TY_POOL && j == 1)
     || ((tk == TY_PORTIO || tk == TY_MMIO) && j <= 1);
 }
 
@@ -2394,7 +2404,8 @@ fn fresh_of(v: &mut Vr, c: &Checker, m: &Mono, p: &Parser, tyx: u64, hint: u64) 
     let cap = fresh_cap(&mut v, l, hint);
     return mk(&mut v, VV_VEC, inner_t(m, tyx), l, el, cap, 0);
   }
-  if k == TY_BOX {
+  // A thread reads like a box holding its function's result.
+  if k == TY_BOX || k == TY_THREAD {
     if v.box_depth >= BOX_DEPTH {
       return mk(&mut v, VV_BOXO, inner_t(m, tyx), 0, 0, 0, 0);
     }
@@ -3480,6 +3491,9 @@ fn vspec_builtin(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, env:
   if span_is(p, n.s, n.e, "mmio_len") {
     return g_len(v, x);
   }
+  if span_is(p, n.s, n.e, "sbytes_len") {
+    return g_id(v, x);
+  }
   if span_is(p, n.s, n.e, "pt_shared") {
     let ix = spec_tm(&mut v, c, &mut m, p, arg_node(p, i, 1), env, oenv, has_old, res, &mut bound);
     return app2(&mut v, OP_SELECT, g_shared(v, x), ix);
@@ -4068,8 +4082,20 @@ fn vcall(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, st: &mut VSt
   if inst == 0 && name_is(p, i, "smp_run") {
     return vsmp_run(&mut v, c, &mut m, p, i, &mut st);
   }
+  if inst == 0 && name_is(p, i, "thread_spawn") {
+    return vthread_spawn(&mut v, c, &mut m, p, i, &mut st);
+  }
+  if inst == 0 && name_is(p, i, "share_with") {
+    return vshare_with(&mut v, c, &mut m, p, i, &mut st);
+  }
+  if inst == 0 && name_is(p, i, "par_each") {
+    return vpar_each(&mut v, c, &mut m, p, i, &mut st);
+  }
   if inst == 0 && (name_is(p, i, "pt_borrow") || name_is(p, i, "pt_borrow_frame")) {
     return vpt_borrow(&mut v, c, &mut m, p, i, &mut st);
+  }
+  if inst == 0 && name_is(p, i, "vec_with_mut") {
+    return vvec_with_mut(&mut v, c, &mut m, p, i, &mut st);
   }
   if inst == 0 && name_is(p, i, "vec_with") {
     return vvec_with(&mut v, c, &mut m, p, i, &mut st);
@@ -4077,6 +4103,10 @@ fn vcall(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, st: &mut VSt
   if inst == 0 && name_is(p, i, "stencil") {
     // A number in the stencil table; the argument is a function name.
     return fresh_u64_named(&mut v, "stencil");
+  }
+  if inst == 0 && name_is(p, i, "code_field") {
+    // A number in the field table; the argument is a field name.
+    return fresh_u64_named(&mut v, "code_field");
   }
   let n = node_at(p.nodes, i);
   let mut args = vec_new[u64]();
@@ -4417,6 +4447,77 @@ fn vpt_borrow(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, st: &mu
   return res;
 }
 
+/// `vec_with_mut(&mut v, i, f, args..)`: element `i` (in bounds) is lent to
+/// `f` as its `&mut` first argument, left in place; what `f` hands back is the
+/// element's new value, written into the vector as `vec_set` would.
+fn vvec_with_mut(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, st: &mut VState) -> u64 {
+  let n = node_at(p.nodes, i);
+  let a0 = n.a;
+  let a1 = next_of(p, a0);
+  let a2 = next_of(p, a1);
+  let mut pre = vec_new[u64]();
+  vec_push(&mut pre, a0);
+  vec_push(&mut pre, a1);
+  let vals = vcall_vals(&mut v, c, &mut m, p, pre, 0, &mut st);
+  let vv = vl_at(v, u_at(vals, 0));
+  let ix = term(v, u_at(vals, 1));
+  let g = app2(&mut v, OP_LT, ix, vv.a);
+  vm_index(&mut v, p, pre, "vlen", false);
+  prove(&mut v, st, g, i, VC_BOUNDS);
+  let el = vec_read(&mut v, c, m, p, vv.ty, vv.b, ix, &mut st);
+  // The element lives in a variable no program can name, for the call.
+  if v.counter < U64_MAX {
+    v.counter = v.counter + 1;
+  }
+  let start = vec_len(v.pool);
+  push_str(&mut v, "with_mut*");
+  push_num(&mut v, v.counter);
+  let key = seal(&mut v, start);
+  let kt = tm_at(v, key);
+  vec_push(&mut st.env, Bind { s: vadd(kt.a, kt.b), e: kt.a, val: el });
+  let mut args = vec_new[u64]();
+  vec_push(&mut args, 0);
+  let mut a = next_of(p, a2);
+  while a != 0 {
+    vec_push(&mut args, a);
+    a = next_of(p, a);
+  }
+  let an = node_at(p.nodes, a2);
+  let x = plain_inst(&mut m, plain_fn(p, an.s, an.e));
+  let res = vcall_args(&mut v, c, &mut m, p, i, args, key, &mut st, x);
+  vec_free(args);
+  let after = get_path(v, m, p, st.env, key);
+  let mut env = vec_new[Bind]();
+  let mut k = 0;
+  while k < vec_len(st.env) {
+    let b = bind_at(st.env, k);
+    if !bind_named(v, p, b, kt.a, kt.b) {
+      vec_push(&mut env, b);
+    }
+    k = k + 1;
+  }
+  let prev = st.env;
+  st.env = env;
+  vec_free(prev);
+  // The element goes back as `vec_set` would put it.
+  let ew = vec_write(&mut v, m, vv.b, ix, after);
+  let ea = vl_at(v, vv.b);
+  let eb = vl_at(v, ew);
+  if v.counts && ea.kind == VV_U && eb.kind == VV_U {
+    let din = count_one(&mut v, term(v, after));
+    let y = app2(&mut v, OP_SELECT, ea.a, ix);
+    let dout = count_one(&mut v, y);
+    let d = app2(&mut v, OP_SUB, din, dout);
+    let f = count_step(&mut v, eb.a, vv.a, ea.a, vv.a, d);
+    vec_push(&mut st.pc, f);
+  }
+  let nv = mk(&mut v, VV_VEC, vv.ty, vv.a, ew, vv.c, 0);
+  put_back(&mut v, m, p, &mut st, a0, nv);
+  vec_free(pre);
+  vec_free(vals);
+  return res;
+}
+
 /// `vec_with(v, i, f, args..)`: an ordinary call of `f` whose first argument
 /// is element `i` of `v` (its value as the vector holds it), which must be in
 /// bounds. The vector is only read, so nothing about it changes.
@@ -4516,6 +4617,403 @@ fn vsmp_run(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, st: &mut 
   let res = vcall_args(&mut v, c, &mut m, p, i, args, 0, &mut st, x);
   vec_free(args);
   return res;
+}
+
+fn is_chan_vbuiltin(p: &Parser, i: u64) -> bool {
+  let n = node_at(p.nodes, i);
+  return n.e > n.s && n.e - n.s > 5 && span_is(p, n.s, n.s + 5, "chan_");
+}
+
+/// The channel builtins. Other threads send and receive at any moment, so
+/// what comes out of a channel is unknown, and so is how many values it
+/// holds; nothing has to be proved.
+fn vchan(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, args: &Vec[u64], vals: &Vec[u64], st: &mut VState) -> u64 {
+  let x0 = u_at(vals, 0);
+  let a0 = vl_at(v, x0);
+  if name_is(p, i, "chan_new") {
+    let ct = intern(&mut m, p, TY_CHAN, a0.ty);
+    return mk_obj(&mut v, m, ct, 0, 0, 0);
+  }
+  if name_is(p, i, "chan_clone") {
+    return mk_obj(&mut v, m, a0.ty, 0, 0, 0);
+  }
+  if name_is(p, i, "chan_send") {
+    return v.unit;
+  }
+  if name_is(p, i, "chan_len") {
+    return fresh_u64_named(&mut v, "chan_len");
+  }
+  let vt = intern(&mut m, p, TY_VEC, inner_t(m, a0.ty));
+  if name_is(p, i, "chan_drop") {
+    return fresh_of_named(&mut v, c, m, p, vt, "chan_left");
+  }
+  // chan_recv: one more element in `out` exactly when it returns true. The
+  // prover forgets the rest of `out`'s contents, but not its length.
+  let ok = fresh_bool_named(&mut v, "recv_ok");
+  let prev = vl_at(v, u_at(vals, 1));
+  let nv = fresh_of_named(&mut v, c, m, p, vt, "recv");
+  let nl = vl_at(v, nv);
+  let one = num(&mut v, 1);
+  let up = app2(&mut v, OP_ADD, prev.a, one);
+  let grown = app2(&mut v, OP_EQ, nl.a, up);
+  let same = app2(&mut v, OP_EQ, nl.a, prev.a);
+  let both = app3(&mut v, OP_ITE, term(v, ok), grown, same);
+  vec_push(&mut st.pc, both);
+  put_back(&mut v, m, p, &mut st, u_at(args, 1), nv);
+  return ok;
+}
+
+fn is_sbytes_builtin(p: &Parser, i: u64) -> bool {
+  let n = node_at(p.nodes, i);
+  return n.e > n.s && n.e - n.s > 7 && span_is(p, n.s, n.s + 7, "sbytes_");
+}
+
+/// Proves that the access of `w` bytes at offset `i` (arguments `wi` and
+/// `ii`) of SharedBytes `b` is a whole word inside it: `w` is one of `ws`
+/// (1, 2, 4 and 8, or with `big` only 4 and 8), `i` is a multiple of `w`
+/// and `i + w <= sbytes_len(b)`.
+fn vsb_word(v: &mut Vr, p: &Parser, i: u64, args: &Vec[u64], vals: &Vec[u64], ii: u64, wi: u64, big: bool, st: &VState) {
+  let b = u_at(vals, 0);
+  let off = term(v, u_at(vals, ii));
+  let w = term(v, u_at(vals, wi));
+  let four = num(&mut v, 4);
+  let eight = num(&mut v, 8);
+  let is4 = app2(&mut v, OP_EQ, w, four);
+  let is8 = app2(&mut v, OP_EQ, w, eight);
+  let mut ok = app2(&mut v, OP_OR, is4, is8);
+  if !big {
+    let one = num(&mut v, 1);
+    let two = num(&mut v, 2);
+    let is1 = app2(&mut v, OP_EQ, w, one);
+    let is2 = app2(&mut v, OP_EQ, w, two);
+    let small = app2(&mut v, OP_OR, is1, is2);
+    ok = app2(&mut v, OP_OR, small, ok);
+  }
+  vm_s(&mut v, "that the width `");
+  vm_arg(&mut v, p, u_at(args, wi));
+  if big {
+    vm_s(&mut v, "` is 4 or 8 bytes");
+  } else {
+    vm_s(&mut v, "` is 1, 2, 4 or 8 bytes");
+  }
+  prove(&mut v, st, ok, i, VC_BOUNDS);
+  let end = app2(&mut v, OP_ADD, off, w);
+  let g = app2(&mut v, OP_LE, end, g_id(v, b));
+  vm_s(&mut v, "that offset `");
+  vm_arg(&mut v, p, u_at(args, ii));
+  vm_s(&mut v, "` is within `");
+  vm_arg(&mut v, p, u_at(args, 0));
+  vm_s(&mut v, "` (`");
+  vm_arg(&mut v, p, u_at(args, ii));
+  vm_s(&mut v, " + ");
+  vm_arg(&mut v, p, u_at(args, wi));
+  vm_s(&mut v, " <= sbytes_len(");
+  vm_arg(&mut v, p, u_at(args, 0));
+  vm_s(&mut v, ")`)");
+  prove(&mut v, st, g, i, VC_BOUNDS);
+  // An atomic access must not straddle two words.
+  let md = app2(&mut v, OP_MOD, off, w);
+  let g2 = app2(&mut v, OP_EQ, md, v.t_zero);
+  vm_s(&mut v, "that the access at offset `");
+  vm_arg(&mut v, p, u_at(args, ii));
+  vm_s(&mut v, "` of `");
+  vm_arg(&mut v, p, u_at(args, 0));
+  vm_s(&mut v, "` is aligned to its width `");
+  vm_arg(&mut v, p, u_at(args, wi));
+  vm_s(&mut v, "`");
+  prove(&mut v, st, g2, i, VC_BOUNDS);
+}
+
+/// A word read from shared bytes: any value another thread may have
+/// written, but it fits in `w` bytes (value `wi`).
+fn vsb_read(v: &mut Vr, p: &Parser, i: u64, vals: &Vec[u64], wi: u64, st: &mut VState) -> u64 {
+  let w = term(v, u_at(vals, wi));
+  let n = node_at(p.nodes, i);
+  let h = atom_src(&mut v, p, n.s, n.e);
+  let r = fresh_u64(&mut v, h);
+  let tr = term(v, r);
+  let one = num(&mut v, 1);
+  let two = num(&mut v, 2);
+  let four = num(&mut v, 4);
+  let m1 = num(&mut v, 255);
+  let m2 = num(&mut v, 65535);
+  let m4 = num(&mut v, 4294967295);
+  let e1 = app2(&mut v, OP_EQ, w, one);
+  let l1 = app2(&mut v, OP_LE, tr, m1);
+  let i1 = app2(&mut v, OP_IMP, e1, l1);
+  vec_push(&mut st.pc, i1);
+  let e2 = app2(&mut v, OP_EQ, w, two);
+  let l2 = app2(&mut v, OP_LE, tr, m2);
+  let i2 = app2(&mut v, OP_IMP, e2, l2);
+  vec_push(&mut st.pc, i2);
+  let e4 = app2(&mut v, OP_EQ, w, four);
+  let l4 = app2(&mut v, OP_LE, tr, m4);
+  let i4 = app2(&mut v, OP_IMP, e4, l4);
+  vec_push(&mut st.pc, i4);
+  return r;
+}
+
+/// The SharedBytes builtins (stage1, hosted). The bytes may change at any
+/// moment, so nothing is known of a value read except that it fits; what
+/// is proved is that every access is inside the bytes and, for the word
+/// accesses, aligned. The length never changes.
+fn vsbytes(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, args: &Vec[u64], vals: &Vec[u64], st: &mut VState) -> u64 {
+  let x0 = u_at(vals, 0);
+  let a0 = vl_at(v, x0);
+  let sbt = kind_ty(m, p, TY_SBYTES);
+  if name_is(p, i, "sbytes_new") {
+    let g = app2(&mut v, OP_LE, a0.a, v.t_allocmax);
+    vm_s(&mut v, "that the allocation size `");
+    vm_arg(&mut v, p, u_at(args, 0));
+    vm_s(&mut v, "` is at most 2^60 bytes");
+    prove(&mut v, st, g, i, VC_ALLOC);
+    return mk_obj(&mut v, m, sbt, a0.a, 0, 0);
+  }
+  if name_is(p, i, "sbytes_len") {
+    return mk_u(&mut v, g_id(v, x0));
+  }
+  if name_is(p, i, "sbytes_clone") {
+    return mk_obj(&mut v, m, sbt, g_id(v, x0), 0, 0);
+  }
+  if name_is(p, i, "sbytes_drop") {
+    return v.unit;
+  }
+  if name_is(p, i, "sbytes_load") || name_is(p, i, "sbytes_get") {
+    vsb_word(&mut v, p, i, args, vals, 1, 2, false, st);
+    return vsb_read(&mut v, p, i, vals, 2, &mut st);
+  }
+  if name_is(p, i, "sbytes_store") || name_is(p, i, "sbytes_set") {
+    vsb_word(&mut v, p, i, args, vals, 1, 2, false, st);
+    return v.unit;
+  }
+  if name_is(p, i, "sbytes_rmw") {
+    let op = term(v, u_at(vals, 1));
+    let five = num(&mut v, 5);
+    let g = app2(&mut v, OP_LE, op, five);
+    vm_s(&mut v, "that the operation `");
+    vm_arg(&mut v, p, u_at(args, 1));
+    vm_s(&mut v, "` is at most 5 (add, sub, and, or, xor, exchange)");
+    prove(&mut v, st, g, i, VC_BOUNDS);
+    vsb_word(&mut v, p, i, args, vals, 2, 3, false, st);
+    return vsb_read(&mut v, p, i, vals, 3, &mut st);
+  }
+  if name_is(p, i, "sbytes_cas") {
+    vsb_word(&mut v, p, i, args, vals, 1, 2, false, st);
+    return vsb_read(&mut v, p, i, vals, 2, &mut st);
+  }
+  if name_is(p, i, "sbytes_wait") {
+    vsb_word(&mut v, p, i, args, vals, 1, 2, true, st);
+    let h = atom_str(&mut v, "wait");
+    let two = num(&mut v, 2);
+    let t = fresh_int(&mut v, h, v.t_zero, two);
+    return mk_u(&mut v, t);
+  }
+  if name_is(p, i, "sbytes_notify") {
+    let off = term(v, u_at(vals, 1));
+    let g = app2(&mut v, OP_LT, off, g_id(v, x0));
+    vm_s(&mut v, "that offset `");
+    vm_arg(&mut v, p, u_at(args, 1));
+    vm_s(&mut v, "` is within `");
+    vm_arg(&mut v, p, u_at(args, 0));
+    vm_s(&mut v, "` (`");
+    vm_arg(&mut v, p, u_at(args, 1));
+    vm_s(&mut v, " < sbytes_len(");
+    vm_arg(&mut v, p, u_at(args, 0));
+    vm_s(&mut v, ")`)");
+    prove(&mut v, st, g, i, VC_BOUNDS);
+    let h = atom_str(&mut v, "woken");
+    let t = fresh_int(&mut v, h, v.t_zero, term(v, u_at(vals, 2)));
+    return mk_u(&mut v, t);
+  }
+  // sbytes_read(b, from, out, at, n) and sbytes_write(b, at, src, from, n):
+  // both ranges inside their buffers. What is read is unknown.
+  let bi = 2;
+  let si = 1;
+  let bo = 3;
+  let mut wh = "source";
+  if name_is(p, i, "sbytes_read") {
+    wh = "destination";
+  }
+  let n = term(v, u_at(vals, 4));
+  let s = term(v, u_at(vals, si));
+  let se = app2(&mut v, OP_ADD, s, n);
+  let g = app2(&mut v, OP_LE, se, g_id(v, x0));
+  vm_s(&mut v, "that bytes `");
+  vm_arg(&mut v, p, u_at(args, si));
+  vm_s(&mut v, "` to `");
+  vm_arg(&mut v, p, u_at(args, si));
+  vm_s(&mut v, " + ");
+  vm_arg(&mut v, p, u_at(args, 4));
+  vm_s(&mut v, "` are within `");
+  vm_arg(&mut v, p, u_at(args, 0));
+  vm_s(&mut v, "` (at most `sbytes_len(");
+  vm_arg(&mut v, p, u_at(args, 0));
+  vm_s(&mut v, ")`)");
+  prove(&mut v, st, g, i, VC_BOUNDS);
+  let bx = u_at(vals, bi);
+  let bv = vl_at(v, bx);
+  let o = term(v, u_at(vals, bo));
+  let oe = app2(&mut v, OP_ADD, o, n);
+  let g2 = app2(&mut v, OP_LE, oe, bv.a);
+  vm_brange(&mut v, p, args, wh, bo, 4, bi);
+  prove(&mut v, st, g2, i, VC_BOUNDS);
+  if name_is(p, i, "sbytes_read") {
+    let h = atom_str(&mut v, "sbytes_read");
+    let fresh = fresh_array(&mut v, h, SO_INT);
+    let inr = port_range(&mut v, o, n);
+    let from = app2(&mut v, OP_SELECT, fresh, v.t_k);
+    let kept = app2(&mut v, OP_SELECT, bv.b, v.t_k);
+    let body = app3(&mut v, OP_ITE, inr, from, kept);
+    let nd = lambda_tm(&mut v, v.t_k, body);
+    let nb = mk(&mut v, VV_BUF, 0, bv.a, nd, 0, 0);
+    put_back(&mut v, m, p, &mut st, u_at(args, bi), nb);
+  }
+  return v.unit;
+}
+
+/// `share_with(s, f, args..)`: `f` gets the shared value as a shared
+/// borrow. Other threads hold it too, so it is a fresh value of which only
+/// its type's invariants are known (proved by `share_new`); `f` cannot
+/// change it.
+fn vshare_with(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, st: &mut VState) -> u64 {
+  let n = node_at(p.nodes, i);
+  let a0 = n.a;
+  let a1 = next_of(p, a0);
+  let lp = place_text(&mut v, p, a0);
+  open_path(&mut v, c, m, p, &mut st.env, lp);
+  let lv = vl_at(v, get_path(v, m, p, st.env, lp));
+  let h = cat_str(&mut v, lp, "_shared");
+  let inner = fresh_of(&mut v, c, m, p, inner_t(m, lv.ty), h);
+  let mut invs = vec_new[u64]();
+  invariant_terms(&mut v, c, &mut m, p, inner, &mut invs);
+  let mut k = 0;
+  while k < vec_len(invs) {
+    vec_push(&mut st.pc, u_at(invs, k));
+    k = vadd(k, 3);
+  }
+  vec_free(invs);
+  // The contents live in a variable no program can name, for the call.
+  if v.counter < U64_MAX {
+    v.counter = v.counter + 1;
+  }
+  let start = vec_len(v.pool);
+  push_str(&mut v, "shared*");
+  push_num(&mut v, v.counter);
+  let key = seal(&mut v, start);
+  let kt = tm_at(v, key);
+  vec_push(&mut st.env, Bind { s: vadd(kt.a, kt.b), e: kt.a, val: inner });
+  let mut args = vec_new[u64]();
+  vec_push(&mut args, 0);
+  let mut a = next_of(p, a1);
+  while a != 0 {
+    vec_push(&mut args, a);
+    a = next_of(p, a);
+  }
+  let an = node_at(p.nodes, a1);
+  let x = plain_inst(&mut m, plain_fn(p, an.s, an.e));
+  let res = vcall_args(&mut v, c, &mut m, p, i, args, key, &mut st, x);
+  vec_free(args);
+  let mut env = vec_new[Bind]();
+  k = 0;
+  while k < vec_len(st.env) {
+    let b = bind_at(st.env, k);
+    if !bind_named(v, p, b, kt.a, kt.b) {
+      vec_push(&mut env, b);
+    }
+    k = k + 1;
+  }
+  let prev = st.env;
+  st.env = env;
+  vec_free(prev);
+  return res;
+}
+
+/// `par_each(&mut v, f, args..)`: `f` runs on every element, each call on
+/// a thread of its own, in no order. One call is verified for an element
+/// the prover knows nothing of but its type's invariants, so `f`'s
+/// precondition is proved for every element at once. Afterwards the vector
+/// has the same length and contents the prover forgets.
+fn vpar_each(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, st: &mut VState) -> u64 {
+  let n = node_at(p.nodes, i);
+  let a0 = n.a;
+  let a1 = next_of(p, a0);
+  let mut pre = vec_new[u64]();
+  vec_push(&mut pre, a0);
+  let vals = vcall_vals(&mut v, c, &mut m, p, pre, 0, &mut st);
+  let vv = vl_at(v, u_at(vals, 0));
+  // A vector value's type is its element type.
+  let el = fresh_of_named(&mut v, c, m, p, vv.ty, "par_elem");
+  let mut invs = vec_new[u64]();
+  invariant_terms(&mut v, c, &mut m, p, el, &mut invs);
+  let mut k = 0;
+  while k < vec_len(invs) {
+    vec_push(&mut st.pc, u_at(invs, k));
+    k = vadd(k, 3);
+  }
+  vec_free(invs);
+  // The element lives in a variable no program can name, for the call.
+  if v.counter < U64_MAX {
+    v.counter = v.counter + 1;
+  }
+  let start = vec_len(v.pool);
+  push_str(&mut v, "par_each*");
+  push_num(&mut v, v.counter);
+  let key = seal(&mut v, start);
+  let kt = tm_at(v, key);
+  vec_push(&mut st.env, Bind { s: vadd(kt.a, kt.b), e: kt.a, val: el });
+  let mut args = vec_new[u64]();
+  vec_push(&mut args, 0);
+  let mut a = next_of(p, a1);
+  while a != 0 {
+    vec_push(&mut args, a);
+    a = next_of(p, a);
+  }
+  let an = node_at(p.nodes, a1);
+  let x = plain_inst(&mut m, plain_fn(p, an.s, an.e));
+  let res = vcall_args(&mut v, c, &mut m, p, i, args, key, &mut st, x);
+  vec_free(args);
+  let mut env = vec_new[Bind]();
+  k = 0;
+  while k < vec_len(st.env) {
+    let b = bind_at(st.env, k);
+    if !bind_named(v, p, b, kt.a, kt.b) {
+      vec_push(&mut env, b);
+    }
+    k = k + 1;
+  }
+  let prev = st.env;
+  st.env = env;
+  vec_free(prev);
+  let vt = intern(&mut m, p, TY_VEC, vv.ty);
+  let nv = fresh_of_named(&mut v, c, m, p, vt, "par_each");
+  let nl = vl_at(v, nv);
+  let same = app2(&mut v, OP_EQ, nl.a, vv.a);
+  vec_push(&mut st.pc, same);
+  put_back(&mut v, m, p, &mut st, a0, nv);
+  vec_free(pre);
+  vec_free(vals);
+  return res;
+}
+
+/// `thread_spawn(f, args..)`: the new thread computes `f(args..)` from
+/// arguments nobody else can reach any more (they were moved in), so it is
+/// verified as that call: `f`'s precondition is proved here. The thread
+/// holds the result like a box, and `thread_join` takes it out with `f`'s
+/// postcondition known of it.
+fn vthread_spawn(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, st: &mut VState) -> u64 {
+  let n = node_at(p.nodes, i);
+  let a0 = n.a;
+  let fnode = node_at(p.nodes, a0);
+  let x = plain_inst(&mut m, plain_fn(p, fnode.s, fnode.e));
+  let mut args = vec_new[u64]();
+  let mut a = next_of(p, a0);
+  while a != 0 {
+    vec_push(&mut args, a);
+    a = next_of(p, a);
+  }
+  let res = vcall_args(&mut v, c, &mut m, p, i, args, 0, &mut st, x);
+  vec_free(args);
+  return mk(&mut v, VV_BOXK, 0, res, 0, 0, 0);
 }
 
 /// A call of a user function (instance `x`): only its contract is used.
@@ -4819,7 +5317,7 @@ fn vbuiltin(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, args: &Ve
     vec_free(invs);
     return r;
   }
-  if name_is(p, i, "unbox") {
+  if name_is(p, i, "unbox") || name_is(p, i, "thread_join") {
     if a0.kind == VV_BOXK {
       return a0.a;
     }
@@ -5172,6 +5670,45 @@ fn vbuiltin_3(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, args: &
   let x1 = u_at(vals, 1);
   let x2 = u_at(vals, 2);
   let a0 = vl_at(v, x0);
+  if is_sbytes_builtin(p, i) {
+    return vsbytes(&mut v, c, &mut m, p, i, args, vals, &mut st);
+  }
+  if is_chan_vbuiltin(p, i) {
+    return vchan(&mut v, c, &mut m, p, i, args, vals, &mut st);
+  }
+  if name_is(p, i, "share_new") {
+    let mut invs = vec_new[u64]();
+    invariant_terms(&mut v, c, &mut m, p, x0, &mut invs);
+    let mut k = 0;
+    while k < vec_len(invs) {
+      vm_s(&mut v, "that the value shared satisfies the invariant ");
+      vm_inv(&mut v, m, p, u_at(invs, vadd(k, 1)), u_at(invs, vadd(k, 2)));
+      prove(&mut v, st, u_at(invs, k), i, VC_LOCKINV);
+      k = vadd(k, 3);
+    }
+    vec_free(invs);
+    let mut t = 0;
+    if has_int_op(c, v.env, i) {
+      t = int_op_ty(c, m, v.env, i);
+    } else {
+      t = val_type(v, &mut m, p, x0);
+    }
+    let sty = intern(&mut m, p, TY_SHARE, t);
+    return mk_obj(&mut v, m, sty, 0, 0, 0);
+  }
+  if name_is(p, i, "share_clone") {
+    return mk_obj(&mut v, m, a0.ty, 0, 0, 0);
+  }
+  if name_is(p, i, "share_drop") {
+    // The value back if this was the last handle, else nothing.
+    let vt = intern(&mut m, p, TY_VEC, inner_t(m, a0.ty));
+    let r = fresh_of_named(&mut v, c, m, p, vt, "unshared");
+    let rv = vl_at(v, r);
+    let one = num(&mut v, 1);
+    let le = app2(&mut v, OP_LE, rv.a, one);
+    vec_push(&mut st.pc, le);
+    return r;
+  }
   if name_is(p, i, "host_argc") {
     return fresh_u64_named(&mut v, "argc");
   }
@@ -5199,13 +5736,43 @@ fn vbuiltin_3(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, args: &
     put_back(&mut v, m, p, &mut st, u_at(args, 4), nv);
     return fresh_u64_named(&mut v, "net_result");
   }
+  if name_is(p, i, "host_sys") {
+    let nv = fresh_of_named(&mut v, c, m, p, v.ty_bytes, "sys_data");
+    put_back(&mut v, m, p, &mut st, u_at(args, 4), nv);
+    return fresh_u64_named(&mut v, "sys_result");
+  }
   if name_is(p, i, "host_sandbox") {
     let nv = fresh_of_named(&mut v, c, m, p, v.ty_bytes, "sandbox_data");
     put_back(&mut v, m, p, &mut st, u_at(args, 4), nv);
     return fresh_u64_named(&mut v, "sandbox_result");
   }
+  if name_is(p, i, "host_own") {
+    return fresh_of_named(&mut v, c, m, p, kind_ty(m, p, TY_HOST), "host");
+  }
   if name_is(p, i, "host_spawn") {
     return fresh_of_named(&mut v, c, m, p, v.ty_child, "child");
+  }
+  if name_is(p, i, "host_spawn_err") {
+    return fresh_of_named(&mut v, c, m, p, v.ty_child, "child");
+  }
+  if name_is(p, i, "child_fd") {
+    return fresh_u64_named(&mut v, "child_fd");
+  }
+  if name_is(p, i, "child_try_read") {
+    let nv = fresh_of_named(&mut v, c, m, p, v.ty_bytes, "try_chunk");
+    put_back(&mut v, m, p, &mut st, u_at(args, 2), nv);
+    return fresh_u64_named(&mut v, "try_read_state");
+  }
+  if name_is(p, i, "child_try_wait") {
+    return fresh_u64_named(&mut v, "try_wait_status");
+  }
+  if name_is(p, i, "child_kill") {
+    return fresh_bool_named(&mut v, "child_kill_ok");
+  }
+  if name_is(p, i, "child_read_err_line") {
+    let nv = fresh_of_named(&mut v, c, m, p, v.ty_bytes, "err_line");
+    put_back(&mut v, m, p, &mut st, u_at(args, 1), nv);
+    return fresh_bool_named(&mut v, "err_line_ok");
   }
   if name_is(p, i, "child_write") {
     return fresh_bool_named(&mut v, "child_write_ok");
@@ -6616,7 +7183,7 @@ fn shape_keeping(p: &Parser, i: u64) -> bool {
     || name_is(p, i, "pt_take") || name_is(p, i, "pt_put_frame") || name_is(p, i, "pt_take_frame")
     || name_is(p, i, "pt_borrow") || name_is(p, i, "pt_borrow_frame") || name_is(p, i, "pt_lease_count") || name_is(p, i, "pt_set_access")
     || name_is(p, i, "pt_put_shared") || name_is(p, i, "pt_take_shared") || name_is(p, i, "shared_drop") || name_is(p, i, "pool_take") || name_is(p, i, "pool_take_dirty") || name_is(p, i, "pool_give") || name_is(p, i, "frame_write")
-    || name_is(p, i, "frame_write8") || name_is(p, i, "bcopy") || name_is(p, i, "bmove") || name_is(p, i, "frame_to_bytes")
+    || name_is(p, i, "frame_write8") || name_is(p, i, "bcopy") || name_is(p, i, "bmove") || name_is(p, i, "frame_to_bytes") || name_is(p, i, "sbytes_read")
     || name_is(p, i, "bytes_to_frame") || name_is(p, i, "frame_to_frame") || name_is(p, i, "dma_to_bytes") || name_is(p, i, "bytes_to_dma") || name_is(p, i, "cpu_set") || name_is(p, i, "cpu_run") || name_is(p, i, "cpu_idle")
     || name_is(p, i, "cpu_fpu_save") || name_is(p, i, "cpu_fpu_load") || name_is(p, i, "pio_in8") || name_is(p, i, "pio_in16")
     || name_is(p, i, "pio_in32") || name_is(p, i, "pio_out8") || name_is(p, i, "pio_out16") || name_is(p, i, "pio_out32")
@@ -6700,7 +7267,7 @@ fn call_changes(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, inst:
   let mut fnode = i;
   let mut skip = 0;
   let mut j = 0;
-  if inst == 0 && name_is(p, i, "locked") && n.a != 0 && kind_of(p, next_of(p, n.a)) == E_VAR {
+  if inst == 0 && (name_is(p, i, "locked") || name_is(p, i, "share_with")) && n.a != 0 && kind_of(p, next_of(p, n.a)) == E_VAR {
     fnode = next_of(p, n.a);
     skip = 2;
     j = 1;
@@ -6716,6 +7283,25 @@ fn call_changes(v: &mut Vr, c: &Checker, m: &mut Mono, p: &Parser, i: u64, inst:
     changed_in_expr(&mut v, c, &mut m, p, next_of(p, n.a), &mut out);
     fnode = next_of(p, next_of(p, n.a));
     skip = 3;
+    j = 1;
+  } else if inst == 0 && name_is(p, i, "vec_with_mut") && n.a != 0 && next_of(p, n.a) != 0
+    && kind_of(p, next_of(p, next_of(p, n.a))) == E_VAR {
+    // `vec_with_mut(&mut v, i, f, ..)` changes `v` and lends the rest to `f`.
+    let tn = node_at(p.nodes, n.a);
+    let tname = list_text(&mut v, p, tn.a);
+    note(&mut v, &mut out, tname, true);
+    changed_in_expr(&mut v, c, &mut m, p, next_of(p, n.a), &mut out);
+    fnode = next_of(p, next_of(p, n.a));
+    skip = 3;
+    j = 1;
+  } else if inst == 0 && name_is(p, i, "par_each") && n.a != 0 && kind_of(p, n.a) == E_MUTBORROW
+    && next_of(p, n.a) != 0 && kind_of(p, next_of(p, n.a)) == E_VAR {
+    // `par_each(&mut v, f, ..)` changes `v` and lends the rest to `f`.
+    let tn = node_at(p.nodes, n.a);
+    let tname = list_text(&mut v, p, tn.a);
+    note(&mut v, &mut out, tname, true);
+    fnode = next_of(p, n.a);
+    skip = 2;
     j = 1;
   } else if inst == 0 && name_is(p, i, "vec_with") && n.a != 0 && next_of(p, n.a) != 0
     && kind_of(p, next_of(p, next_of(p, n.a))) == E_VAR {

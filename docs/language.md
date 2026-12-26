@@ -82,6 +82,7 @@ bastioc0 [--check] [--emit-c] [--backend c|native] [--target hosted|kernel|user]
 | `--emit-c` | Write the generated C (`out.c` unless `-o` is given) instead of an executable |
 | `--target T` | `hosted` (the default), `kernel` or `user`; see [Targets](#targets-and-generated-code). `kernel` and `user` imply `--emit-c` |
 | `--arch A` | `x86_64` (the default) or `aarch64`: the processor to build for. AArch64 works with the C backend; hosted programs compile with `aarch64-linux-gnu-gcc` unless `$CC` is set. The kernel and user targets for AArch64 are bastioc1's only. See [Targets](#targets-and-generated-code) |
+| `--ref-params` | Stage1, C backend: pass a shared borrow `&T` of a struct or enum as `const T *` instead of copying the value into each call. Off by default because stage0 writes the other form (the C of the two compilers is compared); what the program computes is the same |
 | `--backend native` | Experimental: generate x86-64 assembly directly instead of C, assemble it with `as` and link it with `cc`. Hosted target only, and not every builtin yet (`Child`, `Lock`, the device types and libraries without `main` are missing); see [Targets](#targets-and-generated-code) |
 | `--os O` | bastioc1 only: `linux` (the default), `macos` or `windows`. `windows` (with `--backend native-ir`) writes a PE executable with bastioc1's own assembler and linker (`--emit-asm` gives the assembly: the C library's functions are called through thunks that follow the Win64 convention). With `--backend native --arch aarch64` (Apple Silicon) or `--backend native-ir` (Intel), `macos` writes Mach-O assembly (Apple's `as`, linked with `cc`; the runtime is the C library's, `print` goes over `putchar`). Files and child processes of the host runtime are written but untested there so far |
 | `--emit-asm` | With `--backend native`: write the assembly (`out.s` unless `-o` is given) instead of an executable |
@@ -166,6 +167,7 @@ fn main(con: &mut Serial) -> u64 {
 | `Box[T]` | An owning pointer to a `T` on the heap; the only way a type can contain itself |
 | A struct with a linear field, an enum with a linear payload | |
 | `Host`, `Child` | The host system, and a child process (hosted target only) |
+| `Thread[R]`, `SharedBytes`, `Chan[T]`, `Share[T]` | A running thread that will return an `R`, a handle to bytes threads share, a handle to a queue of `T`s threads pass to each other, and a handle to a `T` threads read together (hosted target only, stage1 only). See [Threads](#threads) |
 | `Serial`, `Pool`, `Frame`, `PageTable`, `Mmu`, `Cpu`, `Lease`, `Ports`, `PortIo`, `MmioSpace`, `Mmio`, `Dma` | Capabilities: the console, physical pages, page tables, the MMU, the CPU's user context, a processor's hold on the address space it runs on, I/O ports, memory-mapped device registers and pages lent to devices. See [Kernel capabilities](#kernel-capabilities) |
 
 **Borrows** are allowed only as parameter types, so a borrow can never be stored, returned or outlive the call:
@@ -597,6 +599,182 @@ fn main() -> u64 {
 - An atomic is linear: it must be consumed by `atomic_end` (`E-LINEAR-LEAK`). It cannot hand over ownership: it never holds a linear value.
 - Generated code: an atomic is a pointer to the word on the heap; the operations are the C compiler's `__atomic` builtins with `__ATOMIC_SEQ_CST`. Invariants generate nothing.
 
+### Threads
+
+`thread_spawn(f, args..)` runs `f(args..)` on a new thread and returns a `Thread[R]`, where `R` is what `f` returns. `thread_join(t)` waits for the thread and gives back `f`'s result (stage1 only, hosted target, C backend only so far).
+
+```bastio
+// expect-ok
+fn sum_to(n: u64, b: Buf) -> Buf
+  requires n <= 1000 && len(b) == 1
+  ensures len(result) == 1
+{
+  let mut s = 0;
+  let mut i = 1;
+  while i <= n invariant i >= 1 && i <= n + 1 && s <= i * 1000 {
+    s = s + i;
+    i = i + 1;
+  }
+  return set(b, 0, s);
+}
+
+fn main() -> u64 {
+  let t = thread_spawn(sum_to, 10, alloc(1));   // proves sum_to's requires
+  let b = thread_join(t);                       // len(b) == 1 is known
+  let s = get(b, 0);
+  free(b);
+  return s % 50;
+}
+```
+
+- `f` is the name of a function (not generic, as for `locked`). Every argument is **moved** into the thread, so `f` cannot take a borrow (`E-TYPE`): the thread may outlive the caller's variables, and two threads could otherwise both write one value. What a thread is given is its own until it hands it back as its result; the only memory two threads touch at once is a `SharedBytes` (below), whose every access is atomic, values move between running threads only through a `Chan` (below), which hands each one over whole, and a value several threads read at once is behind a `Share` (below), through which only a `Lock`, an `Atomic` and the other two can change. So no data race can be written.
+- `f`'s precondition is proved where the thread is started, and its postcondition is known of what `thread_join` returns, exactly as for a call: the thread computes `f` of values nobody else can reach.
+- A `Thread` is linear: it must be joined (`E-LINEAR-LEAK`), so whatever the thread owns comes back. Joining a thread that never ends waits forever; that is a deadlock, which is not ruled out (see [concurrency.md](concurrency.md)).
+- An owned `Host` (`host_own`) can be passed to a thread to give it the file system. A `Cpu`, `Mmu` or `Lease` cannot (`E-PIN`), but they do not exist on the hosted target.
+- Generated code: a POSIX thread (`pthread_create`, with a 64 MiB stack; define `BST_THREAD_STACK` for another size). The thread's block on the heap holds its `pthread_t`, the result and the arguments; the `Thread` is its address. A thread that cannot be started stops the program, as running out of memory does.
+
+### Shared bytes
+
+A `SharedBytes` is a run of bytes that any number of threads read and write at once. It is a handle: `sbytes_clone` makes another handle to the same bytes (to move into a thread), and the bytes are freed when the last handle is dropped. Every access is atomic, so there is nothing to prove about who touches the bytes; what is proved is that each access is inside them and, for the word accesses, aligned to its width. This is what JavaScript's `SharedArrayBuffer` and `Atomics` need (stage1 only, hosted target, C backend only so far).
+
+| Builtin | Requires (proved) | Effect |
+| --- | --- | --- |
+| `sbytes_new(n: u64) -> SharedBytes` | `n <= 2^60` | `n` zero bytes; `sbytes_len` of the result is `n` |
+| `sbytes_len(b: &SharedBytes) -> u64` | | The length (`sbytes_len(b)` in specifications); it never changes |
+| `sbytes_clone(b: &SharedBytes) -> SharedBytes` | | Another handle to the same bytes |
+| `sbytes_drop(b: SharedBytes)` | | Gives up a handle; the last one frees the bytes |
+| `sbytes_load(b, i, w) -> u64` and `sbytes_store(b, i, w, v)` | `w` is 1, 2, 4 or 8; `i % w == 0`; `i + w <= sbytes_len(b)` | Reads, or writes the low `w` bytes of `v`, as one sequentially consistent atomic access (little endian, as the machine is) |
+| `sbytes_get(b, i, w) -> u64` and `sbytes_set(b, i, w, v)` | as for `sbytes_load` | The same with relaxed ordering: atomic, but ordered with nothing else (JavaScript's "unordered" accesses) |
+| `sbytes_rmw(b, op, i, w, v) -> u64` | `op <= 5`; as for `sbytes_load` | Atomically replaces the word `x` with `x + v`, `x - v` (both wrapping), `x & v`, `x \| v`, `x ^ v` or `v` (op 0 to 5), and returns `x` |
+| `sbytes_cas(b, i, w, x, v) -> u64` | as for `sbytes_load` | Writes `v` if the word is `x` (both cut to `w` bytes), and returns the word it found |
+| `sbytes_wait(b, i, w, x, ns) -> u64` | `w` is 4 or 8; `i % w == 0`; `i + w <= sbytes_len(b)` | Sleeps while the word is `x`, until `sbytes_notify` wakes this thread or `ns` nanoseconds pass (2^64 - 1: no limit). 0: woken, 1: the word was not `x`, 2: timed out (`Atomics.wait`) |
+| `sbytes_notify(b, i, count) -> u64` | `i < sbytes_len(b)` | Wakes up to `count` threads waiting on the word at `i`, longest waiting first, and returns how many it woke (at most `count`) |
+| `sbytes_read(b, from, out: &mut Bytes, at, n)` | `from + n <= sbytes_len(b)`; `at + n <= blen(out)` | Copies `n` bytes into `out`, each one a relaxed atomic read |
+| `sbytes_write(b, at, src: &Bytes, from, n)` | `at + n <= sbytes_len(b)`; `from + n <= blen(src)` | Copies `n` bytes from `src`, each one a relaxed atomic write |
+
+- Another thread may change the bytes at any moment, so nothing is known of a value read except that it fits in `w` bytes.
+- Only `sbytes_wait` blocks. Its check of the word and its going to sleep happen under the mutex that `sbytes_notify` takes, so a notification sent after the word changed is never lost.
+- Generated code: the handle points to a block holding the count of handles (an atomic), the length, a mutex with the list of waiters, and the bytes; the accesses are the C compiler's `__atomic` builtins. Mixing word sizes on the same bytes is outside what C11 defines but is what every processor does atomically, as in JavaScript engines; it is part of the trusted base with the rest of the prelude.
+
+### Channels
+
+A `Chan[T]` is a handle to a queue of `T`s that any number of threads send to and receive from (stage1 only, hosted target, C backend only so far). Sending moves the value into the queue and receiving moves it out, so a linear value (a `Bytes`, a struct holding a `Vec`) has exactly one owner at every moment. The queue's mutex orders everything the sender did to the value before everything the receiver does to it, so handing a value over is not a data race.
+
+| Builtin | Effect |
+| --- | --- |
+| `chan_new(v: Vec[T]) -> Chan[T]` | A channel holding the elements of `v` (usually `vec_new[T]()`), oldest first |
+| `chan_clone(c: &Chan[T]) -> Chan[T]` | Another handle to the same channel, to move into a thread |
+| `chan_send(c: &Chan[T], x: T)` | Appends `x`; never waits (the queue grows) |
+| `chan_recv(c: &Chan[T], out: &mut Vec[T], ns: u64) -> bool` | Waits up to `ns` nanoseconds (0: not at all; 2^64 - 1: no limit) for a value, moves the oldest one to the end of `out` and returns true; false if none came. The prover knows `vlen(out)` grew by one exactly when the result is true, but forgets `out`'s elements |
+| `chan_len(c: &Chan[T]) -> u64` | How many values are queued right now (others may change it at once) |
+| `chan_drop(c: Chan[T]) -> Vec[T]` | Gives up a handle. The last one frees the channel and returns what is still queued; any other returns an empty vector. The prover does not know which, so a vector of linear values must be emptied before `vec_free` |
+
+- A handle is linear (`E-LINEAR-LEAK` if one is never dropped) and carries a run-time count of handles, like `SharedBytes`.
+- `T` cannot hold a `Cpu`, `Mmu` or `Lease` (`E-PIN`).
+- Generated code: the handle points to a block with the count, a mutex, a condition variable and a ring of elements that doubles when full; values are copied in and out by size.
+
+### Sharing a value between threads
+
+A `Share[T]` is a handle to a `T` that any number of threads read at once (stage1 only, hosted target, C backend only so far). It is how threads reach a `Lock` or an `Atomic` together: nothing can change through a shared borrow except the contents of a `Lock` or `Atomic`, the bytes of a `SharedBytes` and the queue of a `Chan`, and each of those is made for several threads, so reading a shared value is never a data race.
+
+```bastio
+// expect-ok
+struct Tally { n: u64 } invariant n <= 1000;
+struct State { tally: Lock[Tally] }
+
+fn add_one(t: &mut Tally) requires t.n <= 1000 ensures t.n <= 1000 {
+  if t.n < 1000 { t.n = t.n + 1; }
+}
+
+fn run(st: &State) { locked(st.tally, add_one); }
+
+fn worker(s: Share[State]) {
+  share_with(s, run);                 // run(&contents)
+  drop_state(share_drop(s));          // not the last handle: nothing comes back
+}
+
+fn drop_state(v: Vec[State]) {
+  let mut w = v;
+  while vec_len(w) > 0 invariant true {
+    let st = vec_pop(&mut w);
+    lock_end(st.tally);
+  }
+  vec_free(w);
+}
+
+fn main() -> u64 {
+  let s = share_new(State { tally: lock_new(Tally { n: 0 }) });
+  let t = thread_spawn(worker, share_clone(s));
+  thread_join(t);
+  drop_state(share_drop(s));          // the last handle: the State comes back
+  return 0;
+}
+```
+
+| Builtin | Effect |
+| --- | --- |
+| `share_new(v: T) -> Share[T]` | Moves `v` to the heap behind a first handle; proves the invariants of `v` (`E-VERIFY-LOCKINV`), as `lock_new` does |
+| `share_clone(s: &Share[T]) -> Share[T]` | Another handle to the same value |
+| `share_with(s: &Share[T], f, args..) -> R` | Calls `f(&value, args..)` and returns what `f` returns. `f` must take `&T` first (`E-TYPE` otherwise). Other threads hold the value too, so only its invariants are known of it, and `f`'s `requires` must follow from them |
+| `share_drop(s: Share[T]) -> Vec[T]` | Gives up a handle. The last one frees the allocation and returns the value in a vector of one; any other returns an empty vector. The prover knows only that the length is at most 1 |
+
+- A handle is linear and carries a run-time count of handles, like `SharedBytes` and `Chan`: the value comes back from whichever handle is dropped last, on whichever thread.
+- `T` cannot hold a `Cpu`, `Mmu` or `Lease` (`E-PIN`). Lock order (`E-LOCK-ORDER`) is checked over every thread's calls together: `share_with` and `thread_spawn` count as calls of the function they name.
+- Generated code: the value with an atomic count of handles before it; `share_with` passes the value as any `&T` argument is passed.
+
+### Parallel loops
+
+`par_each(&mut v, f, args..)` calls `f(&mut v[k], args..)` for every element of `v` at once, spread over the machine's processors, and returns when every call has returned (stage1 only, hosted target, C backend only so far). It is fork-join, so `f` may take shared borrows of the caller's variables: they outlive the call.
+
+```bastio
+// expect-ok
+struct Job { lo: u64, hi: u64, sum: u64 } invariant lo <= hi;
+
+fn part(j: &mut Job, data: &Vec[u64])
+  requires j.lo <= j.hi              // follows from the invariant
+{
+  if j.hi > vec_len(data) {
+    return;
+  }
+  let mut s = 0;
+  let mut k = j.lo;
+  while k < j.hi invariant k <= j.hi && j.hi <= vlen(data) && s <= k {
+    if vec_get(data, k) == 1 {
+      s = s + 1;
+    }
+    k = k + 1;
+  }
+  j.sum = s;
+}
+
+fn main() -> u64 {
+  let mut data = vec_new[u64]();
+  let mut k = 0;
+  while k < 84 invariant true {
+    vec_push(&mut data, k % 2);
+    k = k + 1;
+  }
+  let mut jobs = vec_new[Job]();
+  vec_push(&mut jobs, Job { lo: 0, hi: 40, sum: 0 });
+  vec_push(&mut jobs, Job { lo: 40, hi: 84, sum: 0 });
+  par_each(&mut jobs, part, data);    // two threads, one job each
+  let b = vec_pop(&mut jobs);
+  let a = vec_pop(&mut jobs);
+  vec_free(jobs);
+  vec_free(data);
+  if a.sum > 42 || b.sum > 42 {
+    return 0;
+  }
+  return a.sum + b.sum;
+}
+```
+
+- `f` returns nothing and takes `&mut S` first, `S` a struct or an enum (`E-TYPE` otherwise): each call gets an element of its own, so no two threads write the same memory.
+- Every other parameter is a shared borrow `&T` or a value that is not linear (`E-TYPE` for `&mut` or a linear value, which every call would own). A shared borrow cannot change anything but what a `Lock`, an `Atomic` or a `SharedBytes` holds, so the threads share nothing they could race on. `S` and `T` cannot hold a `Cpu`, `Mmu` or `Lease` (`E-PIN`).
+- The vector is lent `&mut` for the whole call, so it cannot also be an argument (`E-LINEAR-USE`).
+- Proof: one call is verified for an element of which only its type's invariants are known, so `f`'s `requires` must follow from them and from the other arguments, and then hold for every element. Afterwards the vector has the same length, and the prover forgets its contents (`f`'s `ensures` are not kept).
+- Generated code: a block with a pointer to the elements and the other arguments; the calling thread and up to one fewer threads than there are processors take indices from one atomic counter, and `par_each` returns when every call has. The other threads are a pool started on first use and kept asleep between calls, so a loop that calls `par_each` often (a collector's mark phase) does not start threads each time; a `par_each` that starts while the pool is in use (nested in a body, or on another thread) starts and joins threads of its own.
+
 ## Enums and `match`
 
 ```bastio
@@ -828,6 +1006,7 @@ fn main() -> u64 {
 | `vec_swap(v: &mut Vec[T], i: u64, x: T) -> T` | `i < vlen(v)` | Puts `x` at `i` and returns what was there |
 | `vec_free(v: Vec[T])` | for linear `T`, `vlen(v) == 0` (`E-VERIFY-LEAK`) | Frees the storage |
 | `vec_with(v: &Vec[T], i: u64, f, args..) -> R` | `i < vlen(v)` | Calls `f(&element, args..)` with element `i` left where it is, and returns what `f` returns (stage1 only). `f` is the name of a function whose first parameter is `&T` and whose others take `args..`; the arguments after `f` may not call anything (the element is lent once they are evaluated), and `v` cannot be lent as `&mut` in the same call. The prover knows the element's value, so `f`'s contract applies to `vget(v, i)` |
+| `vec_with_mut(v: &mut Vec[T], i: u64, f, args..) -> R` | `i < vlen(v)` | Like `vec_with`, but `f(&mut element, args..)` may change the element, which stays where it is (stage1 only; `T` is a struct or an enum). Nothing is taken out and put back, so a wide struct is written without the copy `vec_swap` makes. `f` cannot move the element out or drop what it holds that is linear, as for any `&mut` parameter. The prover takes the element `f` hands back as the new value of slot `i`, as `vec_set` would, and the vector's length does not change |
 
 - Elements of a vector of linear values leave only through `vec_pop` and `vec_swap`, and `vec_with` lets a function read one in place without taking it out and putting it back (`f` gets a shared borrow of it, so it can look at the element and lend it on but not move it), and the vector can be freed only when nothing is left, so no per-slot ownership is needed.
 - In specifications, `vlen(v)` is the length and `vget(v, i)` is element `i`, of the element type, for any element type. So `vget(v, i).page`, `len(vget(v, i).page)`, `vget(v, i) is State::Used` and `vlen(vget(grid, i))` all work, typically under `forall i: u64 :: i < vlen(v) ==> ...`.
@@ -940,15 +1119,23 @@ On the hosted target, `main` can ask for `&mut Host`: the program's command line
 | `host_eprint(h: &Host, text: &Bytes)` | Writes the bytes to standard error |
 | `host_env(h: &Host, name: Str, out: &mut Bytes) -> bool` | Replaces `out` with the value of the environment variable `name`; false (and `out` unchanged) if it is not set |
 | `host_cpus(h: &Host) -> u64` | Number of processors online (at least 1, which the prover does not know) |
-| `host_net(h: &mut Host, op: u64, a: u64, b: u64, buf: &mut Bytes) -> u64` | TCP sockets, one call with an operation number (use `std/net.bastio`, which wraps them). `0` listen on IPv4 address `a` (host order), port `b`; `1` accept on listener `a`; `2` connect to address `a`, port `b & 65535`, giving up after `b >> 16` milliseconds when that is not 0 (at most one hour; the limit also bounds each later read and send on that socket; Windows ignores it); `9` connect over IPv6 to the 16 bytes (network order) in `buf`, port `b & 65535` and limit `b >> 16` as for `2` (`a` is 0; `buf` is not changed); `3` read up to `b` bytes from `a` into `buf`; `4` send `buf` on `a`, returning the count; `5` close `a`; `6` port of listener `a`; `7` the time in seconds since 1970; `8` replace `buf` with `b` random bytes (at most 256) from the system's source (`std/net.bastio` has `net_now` and `net_random`). A failure is 2^64 - 1; every socket call fails in WebAssembly (the time and random bytes work there) (on Windows the sockets are Winsock, loaded on the first call) |
+| `host_own(h: &Host) -> Host` and `host_return(h: Host)` | An owned `Host`, to keep in a struct field and lend from there (`host_read(vm.host, ..)`, `&mut vm.host`); it is linear, so it must be given back with `host_return` before the program ends (stage1 only, C backend only so far). A `Host` holds no data, so owning one grants nothing that `main`'s does not |
+| `host_net(h: &mut Host, op: u64, a: u64, b: u64, buf: &mut Bytes) -> u64` | TCP sockets, one call with an operation number (use `std/net.bastio`, which wraps them). `0` listen on IPv4 address `a` (host order), port `b`; `1` accept on listener `a`; `2` connect to address `a`, port `b & 65535`, giving up after `b >> 16` milliseconds when that is not 0 (at most one hour; the limit also bounds each later read and send on that socket; Windows ignores it); `9` connect over IPv6 to the 16 bytes (network order) in `buf`, port `b & 65535` and limit `b >> 16` as for `2` (`a` is 0; `buf` is not changed); `3` read up to `b` bytes from `a` into `buf`; `4` send `buf` on `a`, returning the count; `5` close `a`; `6` port of listener `a`; `7` the time in seconds since 1970; `8` replace `buf` with `b` random bytes (at most 256) from the system's source (`std/net.bastio` has `net_now` and `net_random`); `10` shut down one direction of socket `a` (`b`: 0 reading, 1 writing, 2 both) and keep it open (`net_shutdown_send`; C backend only so far, the native backends fail it); `11` start a connect to address `a`, port `b`, without waiting: the socket is non-blocking and becomes writable when the connection is made (`net_connect_start`); `12` the outcome of that connect on socket `a`: 0, or the error number (`net_connect_result`); `13` listen over IPv6 on the 16 bytes in `buf`, port `b` (dual stack; `net_listen6`); `14` bind a non-blocking UDP socket to IPv4 address `a`, port `b & 65535`; bit 16 of `b` sets SO_REUSEADDR (`net_udp_open`, `net_udp_open_reuse`); `15` send `buf` from UDP socket `a` to address `b >> 16`, port `b & 65535` (`net_udp_send`); `16` receive one datagram of at most `b` bytes from `a` into `buf`, returning the sender's address << 32, port << 16 and the length (`net_udp_recv`); `17` the local (`b` 0) or remote (`b` 1) address of socket `a`: the address bytes (4 or 16) replace `buf`, the answer is the port plus 4 or 6 << 16 (`net_sockname`); `18` connect to the Unix domain socket whose path (1 to 107 bytes, no NUL; on Linux a leading `@` names an abstract socket) is in `buf`, with limit `b >> 16` milliseconds as for `2` (`a` is 0; `net_connect_unix`); `19` listen on the Unix socket at that path (`net_listen_unix`; an existing socket file makes it fail); `20` set option `b` of socket `a` from the bytes in `buf`: 1 and 2 join and leave an IPv4 multicast group (group and interface, 4 + 4 bytes), 3 the multicast interface, 4 the multicast TTL, 5 multicast loopback, 6 the TTL, 7 SO_BROADCAST, 8 close with a reset (`net_setopt`); 11 to 20 exist on the Linux C backend only. A failure is 2^64 - 1; every socket call fails in WebAssembly (the time and random bytes work there) (on Windows the sockets are Winsock, loaded on the first call) |
 | `host_sandbox(h: &mut Host, op: u64, a: u64, b: u64, buf: &mut Bytes) -> u64` | Giving up what the program may do, and naming paths before it does (stage1 only). `0` sets no_new_privs; `1` installs the seccomp filter whose instructions are `buf` (8 bytes each, little endian: code `u16`, jt `u8`, jf `u8`, k `u32`; 1 to 4096 of them) with flags `a`; `2` returns the Landlock ABI version; `3` creates a Landlock ruleset from the `struct landlock_ruleset_attr` bytes in `buf` and returns its descriptor (close-on-exec); `4` lets ruleset `a` reach the path in `buf` with access `b` (a path that is not a directory keeps only the file rights of `b`, 49159); `5` lets ruleset `a` reach TCP port `b & 65535` with access `b >> 16`; `6` restricts the program to ruleset `a`; `7` closes descriptor `a`; `8` replaces `buf` with its path made absolute (`realpath`; `buf` is unchanged if that fails); `9` replaces `buf` with the current directory; `10` returns the error number of the last call that failed. A path holding a NUL fails. A failure is 2^64 - 1. Operations 0 to 7 work on Linux (x86-64 and AArch64) only; 8 and 9 also work through the C backend elsewhere; the macOS and Windows native backends and WebAssembly fail every call |
 | `f64_add(a: u64, b: u64) -> u64` and the other `f64_*` builtins | IEEE 754 doubles carried as their bits in a `u64` (stage1 only, C backend only so far; use `std/f64.bastio`, which wraps them in a type `F64`): `f64_add`, `f64_sub`, `f64_mul`, `f64_div`, `f64_fma(a, b, c)`; `f64_eq`, `f64_lt`, `f64_le` (false with NaN); `f64_from_u64`, `f64_from_i64(n: i64)`, `f64_to_u64`, `f64_to_i64 -> i64` (toward zero, saturating, NaN is 0); `f64_math(k, x)` and `f64_math2(k, x, y)` for the C library's functions by number; `f64_parse(s: &Bytes)` (`strtod`, NaN unless all of `s` is used); `f64_digits(x, out: &mut Bytes) -> i64` (the shortest digits that read back, and the decimal exponent); `f64_fmt_e(x, prec, out)` and `f64_fmt_f(x, prec, out)` (printf's `%.*e` and `%.*f`). Proofs know only that each result is a value of its type |
-| `stencil`, `code_build`, `code_call`, `code_free` | Machine code from plans, for JIT compilers (stage1 only): see [Machine code from plans](#machine-code-from-plans) |
+| `host_sys(h: &mut Host, op: u64, a: u64, b: u64, buf: &mut Bytes) -> u64` | The operating system's files, descriptors, clocks and readiness, one call with an operation number (stage1 only, C backend only so far; use `std/os.bastio`, which wraps it). `0` write `buf` to descriptor `a`, returning the count; `1` read up to `b` bytes from `a` into `buf`; `2` open the path `buf` with flags `a` (1 read, 2 write, 4 create, 8 truncate, 16 append, 32 exclusive; close-on-exec) and permission bits `b`; `3` close `a`; `4`, `5`, `6` move `a`'s position to `b`, to `b` (signed) from the end, or by `b` from where it is, returning the new position; `10` the monotonic clock and `11` the time since 1970, in nanoseconds; `12` the processor time used, in nanoseconds; `13` the local time zone at `a` seconds since 1970 (signed), replacing `buf` with its abbreviation and returning its offset east of UTC in seconds plus 172800, plus 2^32 during summer time; `20` stat the path `buf` (`a` = 1: a link itself), replacing `buf` with eight little-endian words (kind: 1 file, 2 directory, 3 link, 4 other; size; permission bits; modification, access and status-change times in nanoseconds; device; inode) and returning the kind; `21` the same for descriptor `a`; `22` replace the directory path `buf` with its entries (a kind byte, the name, a zero byte each; not `.` and `..`), returning how many; `23` mkdir (bits `a`), `24` rmdir, `25` unlink, `26` chdir, `27` chmod (bits `a`) of the path `buf`; `28` rename and `29` symlink, the two paths being `buf` before and after byte `a`; `30` replace the link path `buf` with its target; `31` with its real path; `32` replace `buf` with the current directory; `33` cut file `a` to `b` bytes; `34` hard link: the two paths `buf` before and after byte `a` (existing, new); `35` set the access time `a` and modification time `b`, in nanoseconds since 1970, of the path `buf`; `36` chmod (bits `b`) of descriptor `a` (`34` and `36` fail on Windows); `40` the process id; `41` 1 if `a` is a terminal; `50` poll the descriptors in `buf` (8 bytes each: fd `s32`, events `s16`, revents `s16`, filled in) for at most `a` ms (2^64 - 1: no limit), returning how many are ready; `51` a pipe (the read end, and the write end shifted up 32 bits); `52` make `a` non-blocking (`b` = 1) or blocking; Linux: `53` epoll_create, `54` epoll_ctl on `a` with operation `b & 255` (1 add, 2 delete, 3 modify) on descriptor `b >> 8` and the event in `buf` (events `u32`, data `u64`), `55` epoll_wait on `a` for at most `b` events and the time limit in the first word of `buf`, replacing `buf` with the events (12 bytes each); Linux and macOS: `61` catch signal `a` (1 to 63, not KILL or STOP) when `b` = 1, or restore its default action when `b` = 0; the handler only records it and writes a byte to a pipe, so it is safe to catch SIGINT, SIGTERM and the like; `62` the set of signals caught since the last call, as a mask with bit `n` for signal `n`, and clears it; `63` the read end of the non-blocking pipe that gets one byte for each caught signal, to put in the `50` or epoll set (the caller drains it); `64` send signal `b` to process `a` (`kill`); `60` the error number of the last call that failed. A failure is 2^64 - 1. On Windows there are no symbolic links (`29` and `30` fail, and `a` = 1 stats the path itself), and `50`, `52` and the epoll calls fail |
+| `stencil`, `code_field`, `code_build`, `code_call`, `code_free` | Machine code from plans, for JIT compilers (stage1 only): see [Machine code from plans](#machine-code-from-plans) |
 | `host_spawn(h: &Host, argv: &Vec[Bytes]) -> Child` | Starts `argv[0]` (looked up in `PATH`) with arguments `argv`. A program that cannot be started gives a child that exits with 127 and writes nothing |
 | `child_write(c: &mut Child, data: &Bytes) -> bool` | Writes to the child's standard input; false if it can no longer be written |
 | `child_close(c: &mut Child)` | Closes the child's standard input, so a program that reads to the end of its input can finish |
 | `child_read_line(c: &mut Child, out: &mut Bytes) -> bool` | Replaces `out` with the next line of output, without the newline; false at the end of the output |
 | `child_wait(c: Child) -> u64` | Closes the pipes, waits for the child and returns its exit status (128 + the signal number if a signal ended it); the prover knows it is `<= 255` |
+| `host_spawn_err(h: &Host, argv: &Vec[Bytes]) -> Child` | Like `host_spawn`, but the child's standard error is a pipe of its own instead of the program's (stage1 only, C backend only so far). Read it with `child_read_err_line`, and keep reading: a child that fills the pipe waits for its reader |
+| `child_read_err_line(c: &mut Child, out: &mut Bytes) -> bool` | Replaces `out` with the next line of the standard error of a child started with `host_spawn_err`, without the newline; false at the end, or for a child started with `host_spawn` (stage1 only, C backend only so far) |
+| `child_fd(c: &Child, which: u64) -> u64` | The descriptor of the child's standard input (`which` 0), output (1) or error pipe (2, only for `host_spawn_err`), for a caller that polls; `u64::MAX` if there is none (stage1 only, C backend only so far) |
+| `child_try_read(c: &mut Child, which: u64, out: &mut Bytes) -> u64` | Reads what the pipe has now without waiting: 0 and `out` replaced by the chunk (up to 64 KiB), 1 if nothing is there yet, 2 at the end of the stream. Reads the descriptor itself, so do not mix it with `child_read_line` on the same stream (stage1 only, C backend only so far) |
+| `child_try_wait(c: &Child) -> u64` | 256 while the child runs, else its exit status as `child_wait` reports it, except that a child ended by a signal gives 512 plus the signal number (an exit status of 130 and death by signal 2 stay apart). It does not reap the child: `child_wait` must still be called (stage1 only, C backend only so far) |
+| `child_kill(c: &Child, sig: u64) -> bool` | Sends signal `sig` to the child, which `child_wait` has not yet waited for (on Windows any signal but 0 ends it, and 0 asks whether it still runs); false if that failed or the child could not be started (stage1 only, C backend only so far) |
 
 ```bastio
 // expect-exit: 0
@@ -981,9 +1168,12 @@ For a JIT compiler (stage1 only, hosted, C backend; machine code on x86-64 Linux
 | Builtin | Effect |
 | --- | --- |
 | `stencil(f) -> u64` | `f`'s number in the stencil table. `f` must be `fn(ctx: &mut T, a: u64, b: u64, c: u64, d: u64) -> u64`, not generic, without `requires` (`E-TYPE`); every stencil and every `code_call` uses the same struct `T` |
+| `code_field(path) -> u64`, `code_field(path, member) -> u64` | `path` is a `u64`, `Vec[u64]` or `Vec[S]` field of the stencils' context struct `T`, written as a name or as fields of structs (`h.objs`); `member`, if given, is a `bool`, unsigned integer or `Vec[u64]` field of `S` (`E-TYPE` for anything else). Returns its number in the field table: `LOAD` and `STORE` take a plain `Vec[u64]`, `LOADF` and `STOREF` a scalar member, `LOADIN`, `STOREIN` and `LENIN` a `Vec[u64]` member, `LEN` any vector, `LOADS` and `STORES` a `u64` field of `T` itself (a plan that uses a number with an item of another kind builds nothing) |
 | `code_build(h: &Host, plan: &Vec[u64]) -> u64` | Checks the plan and builds its code; returns its id, or 0 if the plan breaks a rule, memory cannot be mapped or the platform has no machine code |
 | `code_call(code: u64, ctx: &mut T, entry: u64) -> u64` | Runs the code from entry point `entry`, lending it `ctx`, and returns what it returns. 0 for an unknown or freed id or a missing entry. Afterwards nothing proved about `ctx` before the call is known (the stencils may have changed it in any way) |
 | `code_free(h: &Host, code: u64)` | Unmaps the code (when the last call into it returns, if it is running). Ids are never reused |
+
+Each thread (`thread_spawn`) has its own table of code: an id is known only on the thread that built it, and elsewhere `code_call` gives 0 and `code_free` does nothing.
 
 A plan item is an opcode word followed by its operands; a label `L` is the offset in the plan of an item, or the plan's length:
 
@@ -995,6 +1185,32 @@ A plan item is an opcode word followed by its operands; a label `L` is the offse
 | `4 L` | Go to `L` |
 | `5` / `6 v` | Return the current value / `v` |
 | `7 L` | The next entry point (numbered from 0 in plan order) starts at `L` |
+
+The code also has sixteen 64-bit registers `r0..r15` of its own (all 0 on entry), which stay in machine registers or a frame and are not visible to stencils (pass them with `CALLR`, take a result with `GETCUR`):
+
+| Item | Meaning |
+| --- | --- |
+| `8 d x` / `9 d a` | `r[d] = x` / `r[d] = r[a]` |
+| `10 op d a b` / `11 op d a x` | `r[d] = r[a] op r[b]` / `op x`; op 0 add, 1 sub, 2 mul (wrapping), 3 and, 4 or, 5 xor, 6 shl, 7 sar, 8 shr (shift counts mod 64) |
+| `12 op d a b L` | add, sub or mul that goes to `L`, leaving `r[d]` unchanged, unless the 64-bit result is the sign extension of its low 32 bits |
+| `13 c a b L` / `14 c a x L` | Go to `L` if `r[a] c r[b]` / `r[a] c x`; c: 0 eq, 1 ne, 2 to 5 lt, le, gt, ge signed, 6 to 9 lt, le, gt, ge unsigned |
+| `15 d` / `16 a` | `r[d] =` the current value / the current value `= r[a]` |
+| `17 d f b i L` | `r[d] = ` element `r[b] + r[i]` of ctx field `f` (from `code_field`), or go to `L` if that index is not below the field's length now |
+| `18 f b i s L` | Element `r[b] + r[i]` of field `f` `= r[s]`, or go to `L` |
+| `19 k a b c d` | `CALL` with arguments `r[a]`, `r[b]`, `r[c]`, `r[d]` |
+| `20 op d a b` | `r[d] = r[a] op r[b]` on the registers as doubles (their bits); op 0 add, 1 sub, 2 mul, 3 div |
+| `21 op d a` | `r[d]` from `r[a]` as a double; op 0 sqrt, 1 neg, 2 abs, 3 the signed integer `r[a]` as a double, 4 `r[a]` cut towards 0 to a signed integer (a NaN or a value out of range gives 2^63) |
+| `22 c a b L` | Go to `L` if `r[a] c r[b]` as doubles; c 0 eq, 1 ne, 2 lt, 3 le, 4 gt, 5 ge. Every compare with a NaN is false except ne |
+| `23 d f i L` / `24 f i s L` | `r[d] =` the scalar member `f` (zero-extended) of element `r[i]` of its `Vec[S]` / that member `=` the low bits of `r[s]`; go to `L` if the index is not below the length now |
+| `25 d f i j L` / `26 f i j s L` | `r[d] =` element `r[j]` of the `Vec[u64]` member `f` of element `r[i]` / that element `= r[s]`; go to `L` if either index is not below its length now |
+| `27 d f` / `28 d f i L` | `r[d] =` the length of `f` now / of the `Vec[u64]` member of element `r[i]` (or go to `L`) |
+| `29 a` | Go to the body of entry point `r[a]` (numbered from 0 in the order of the `7 L` items), keeping the registers and the frame: a call and return inside the machine code. If `r[a]` is not an entry's number nothing happens and the next item runs. The addresses are a table after the code, so the jump stays inside it |
+| `30 d f b k L` / `31 f b k s L` | `r[d] =` element `r[b] + k` of the `Vec[u64]` field `f` (`k` an immediate below 2^31) / that element `= r[s]`; go to `L` if the index is not below the length now. The same check as `17` and `18` with the index in the instruction, so a register file or a frame is read with about half the instructions |
+| `32 f n x L` | Append `r[n]` copies of `r[x]` to the `Vec[u64]` field `f`; go to `L` if the room the vector has now (capacity minus length) is smaller than `r[n]`. It never grows the vector, and the comparison cannot wrap, so a huge count takes `L`. A JIT uses it to fill a new frame's registers in one instruction |
+| `33 f L` / `34 f n L` | `33` appends one element, all bytes zero, to the `Vec` field `f` (a `Vec[u64]`, or a `Vec[S]` through any of its members); `34` sets its length to `r[n]`. `33` goes to `L` when there is no room, `34` when `r[n]` is above the length: neither grows or frees anything, and a shortened vector keeps its capacity. A JIT pushes and pops a call frame record with them, filling its members with `24` |
+| `35 d f` / `36 f s` | `r[d] =` / `field f =` the `u64` field `f` of the context struct itself, named with `code_field(path)` where the path ends at a `u64` (a nested one such as `h.allocs` is fine). The other items refuse such a field and these refuse a vector. A JIT reads and writes its base register and a collection threshold without a stencil call |
+
+The length and data pointer of a field are read from the context at every access, so a stencil that grows the vector cannot leave the code a stale pointer, and every index is compared with the length first: a plan that indexes out of range takes its `L` branch (the usual place to fall back to the stencil path) instead of touching memory. `tests/pass/code_regs.bastio` checks each register item and `tests/pass/code_indjmp.bastio` the indirect jump, `tests/pass/code_idxk.bastio` the immediate-index items and `tests/pass/code_objs.bastio` the object items (a `Vec[Obj]` reached as `h.objs`, scalar and `props` members, every bounds branch); `tests/pass/code_f64.bastio` checks the double items against `std/f64.bastio`; `tests/pass/code_regs_speed.bastio` checks that a counting loop on registers is at least 3 times faster than the same loop through stencils.
 
 Running off the end returns the current value. The pages are written while read-write and then made read-execute, never both at once (W^X). Termination is not guaranteed, as for any code. The assembler is part of the trusted base (`prelude code` in `--trusted-base`). `tests/pass/code_plan.bastio` runs a loop through stencils.
 
@@ -1463,7 +1679,7 @@ Syntax, types and linearity:
 | `E-LINEAR-LEAK` | A linear value is still owned at the end of its scope or at a `return`, is overwritten, or is dropped by `_` |
 | `E-LINEAR-BRANCH` | Only one arm of an `if` or a `match` consumes a value; a loop body changes the ownership of an outer value |
 | `E-LOCK-ORDER` | A lock may be taken while a lock of the same class (contents type) is held, or lock classes are taken in opposite orders in two places |
-| `E-PIN` | A `Cpu`, `Mmu` or `Lease` (or a value holding one) is put in a lock or shared between processors by `smp_run` |
+| `E-PIN` | A `Cpu`, `Mmu` or `Lease` (or a value holding one) is put in a lock, shared between processors by `smp_run` or moved to another thread by `thread_spawn` |
 
 Proofs:
 
@@ -1573,4 +1789,4 @@ What a program that `bastioc0` accepts is guaranteed: no out-of-bounds access, n
 
 ## Not in the language yet
 
-Planned, in [ROADMAP.md](../ROADMAP.md): the rest of concurrency (threads, atomics, interrupt-safe locks; designed in [concurrency.md](concurrency.md)), more hardware capabilities (`IrqOff`), allocation failure in the type, and a native x86-64 backend. Inference of type arguments, modules with qualified names, and hand-written lemmas for proofs Z3 cannot find are open questions.
+Planned, in [ROADMAP.md](../ROADMAP.md): the rest of concurrency (fork-join `par`, interrupt-safe locks; designed in [concurrency.md](concurrency.md)), more hardware capabilities (`IrqOff`), allocation failure in the type, and a native x86-64 backend. Inference of type arguments, modules with qualified names, and hand-written lemmas for proofs Z3 cannot find are open questions.

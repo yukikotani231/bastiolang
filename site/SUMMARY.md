@@ -75,6 +75,7 @@
   - [core/rsa.bastio](lib-core-rsa.md)
   - [core/x509.bastio](lib-core-x509.md)
   - [core/tls13client.bastio](lib-core-tls13client.md)
+  - [core/tls13server.bastio](lib-core-tls13server.md)
   - [core/url.bastio](lib-core-url.md)
   - [core/utf8.bastio](lib-core-utf8.md)
   - [core/x25519.bastio](lib-core-x25519.md)
@@ -84,6 +85,7 @@
   - [std/f64.bastio](lib-std-f64.md)
   - [std/host.bastio](lib-std-host.md)
   - [std/net.bastio](lib-std-net.md)
+  - [std/os.bastio](lib-std-os.md)
   - [std/http.bastio](lib-std-http.md)
   - [std/https.bastio](lib-std-https.md)
 
