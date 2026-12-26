@@ -144,8 +144,8 @@ static void want(const char *what, int ok) {
     bad += !ok;
 }
 int main(void) {
-    bst_arena2_words = 1u << 20;
-    bst_arena2 = malloc(8u << 20);
+    bst_arena2_words = 1u << 21;
+    bst_arena2 = malloc(16u << 20);
     for (uint64_t n = 1; n < 8191; n++) {
         bst_buf b = bst_alloc(n);
         for (uint64_t i = 0; i < n; i++) if (b.data[i]) { want("a used block is zeroed again", 0); return 1; }
@@ -161,12 +161,24 @@ int main(void) {
     }
     for (int i = 0; i < 64; i++) for (uint64_t k = 0; k < keep[i].len; k++) over |= keep[i].data[k] != (uint64_t)i;
     want("blocks do not overlap", !over);
+    bst_buf big = bst_alloc(1000000);
     while (bst_try_alloc(10000).data) { }
     while (bst_try_alloc(100).data) { }
-    want("what may fail leaves a sixteenth of the extension", bst_arena2_words - bst_arena2_top >= bst_arena2_words / 16);
-    want("and what may not still gets it", bst_alloc(50000).data != 0 && !stopped);
+    want("what may fail leaves the last 128 KiB of the extension", bst_arena2_words - bst_arena2_top >= 16384);
+    want("and what may not still gets it", bst_alloc(12000).data != 0 && !stopped);
     want("a size past the heap is refused", !bst_try_alloc(1ull << 60).data);
-    bst_alloc(1u << 20);
+    want("nothing of 9000 words is left for what may fail", !bst_try_alloc(8999).data);
+    bst_free(big);
+    int got = 0, clean = 1;                             /* 111 blocks of 9000 words fit in the old one, which had 1000001 */
+    bst_buf part[200];
+    while (got < 200 && (part[got] = bst_try_alloc(8999)).data) {
+        for (uint64_t k = 0; k < 8999; k++) { clean &= part[got].data[k] == 0; part[got].data[k] = got; }
+        got++;
+    }
+    for (int i = 0; i < got; i++) for (uint64_t k = 0; k < 8999; k++) clean &= part[i].data[k] == (uint64_t)i;
+    want("a big free block is used for smaller ones", got == 111);
+    want("whose parts are zeroed and do not overlap", clean);
+    bst_alloc(1u << 21);
     want("what may not fail stops the kernel when nothing is left", stopped);
     return bad != 0;
 }

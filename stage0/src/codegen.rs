@@ -715,6 +715,17 @@ static uint64_t bst_block_words(uint64_t words) {
     int s = 60 - __builtin_clzll(words - 1);
     return (((words - 1) >> s) + 1) << s;
 }
+/* Puts the block f of `words` words on the free list for its size. */
+static void bst_give(bst_free_t *f, uint64_t words) {
+    f->words = words;
+    if (words < BST_BINS) {
+        f->next = bst_bin[words];
+        bst_bin[words] = f;
+    } else {
+        f->next = bst_free_list;
+        bst_free_list = f;
+    }
+}
 /* An empty buffer with no memory when the arena is full, or would be left with
  * less than `keep` words of its extension. */
 static bst_buf bst_take(uint64_t n, uint64_t keep) {
@@ -747,6 +758,18 @@ static bst_buf bst_take(uint64_t n, uint64_t keep) {
         bst_arena2_top += words;
         blk[0] = words;
     }
+    if (!blk) {                                  /* no room left: the front of a bigger free block, as a table that grew leaves */
+        bst_free_t **pp = &bst_free_list;
+        while (*pp && (*pp)->words < words + 2) pp = &(*pp)->next;
+        bst_free_t *f = *pp;
+        if (f) {
+            uint64_t rest = f->words - words;
+            *pp = f->next;
+            blk = (uint64_t *)f;
+            blk[0] = words;
+            bst_give((bst_free_t *)(blk + words), rest);
+        }
+    }
     bst_lock_release(&bst_arena_lock);
     if (!blk) { bst_buf none = { 0, 0 }; return none; }
     uint64_t *z = blk + 1, zc = words - 1;       /* rep stosq: one string store, not a word at a time */
@@ -754,9 +777,9 @@ static bst_buf bst_take(uint64_t n, uint64_t keep) {
     bst_buf b = { n, blk + 1 };
     return b;
 }
-/* What may fail leaves a sixteenth of the extension to what may not, so a
+/* What may fail leaves the last 128 KiB of the extension to what may not, so a
  * table that has grown as far as it can does not stop the kernel. */
-static bst_buf bst_try_alloc(uint64_t n) { return bst_take(n, bst_arena2_words / 16); }
+static bst_buf bst_try_alloc(uint64_t n) { return bst_take(n, 16384); }
 static bst_buf bst_alloc(uint64_t n) {
     bst_buf b = bst_take(n, 0);
     if (!b.data) { bst_puts("bastio: out of memory\n"); bst_halt(); }
@@ -767,14 +790,7 @@ static void bst_free(bst_buf b) {
     uint64_t *blk = b.data - 1;
     bst_free_t *f = (bst_free_t *)blk;
     bst_lock_acquire(&bst_arena_lock);
-    f->words = blk[0];
-    if (f->words < BST_BINS) {
-        f->next = bst_bin[f->words];
-        bst_bin[f->words] = f;
-    } else {
-        f->next = bst_free_list;
-        bst_free_list = f;
-    }
+    bst_give(f, blk[0]);
     bst_lock_release(&bst_arena_lock);
 }
 static void bst_print(uint64_t v) {
