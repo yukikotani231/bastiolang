@@ -1,0 +1,67 @@
+// expect-exit: 0
+// flags: --ref-params
+// With `--ref-params` the C of a `&mut` parameter is a `restrict` pointer and
+// the little-endian helpers of core/endian.bastio get a body that gcc makes
+// one load or store. The bytes must land where they would one by
+// one: here the word-sized helpers at every offset, between two buffers in
+// one struct, and a store whose index and value come from the same buffer.
+import "core/endian.bastio";
+struct Two { a: Bytes, b: Bytes, n: u64 }
+
+fn swap8(t: &mut Two, i: u64)
+  requires i + 8 <= blen(t.a) && i + 8 <= blen(t.b)
+  ensures blen(t.a) == blen(old(t).a) && blen(t.b) == blen(old(t).b)
+{
+  let x = load_le64(t.a, i);
+  store_be64(&mut t.b, i, x);
+  store_le64(&mut t.a, i, load_be64(t.b, i) ^ 1);
+  t.n = t.n ^ x;
+}
+
+fn chase(b: &mut Bytes, i: u64)
+  requires i + 4 <= blen(b)
+  ensures blen(b) == blen(old(b))
+{
+  bset(&mut b, i + 1, bget(b, i));
+  bset(&mut b, i + 2, bget(b, i + 1) ^ 5);
+  bset(&mut b, i + 3, bget(b, i + 2) ^ bget(b, i + 1));
+}
+
+fn main() -> u64 {
+  let mut t = Two { a: balloc(24), b: balloc(24), n: 0 };
+  let mut ok = true;
+  let mut i = 0;
+  while i <= 16
+    invariant i <= 17 && blen(t.a) == 24 && blen(t.b) == 24
+  {
+    let mut j = 0;
+    while j < 24
+      invariant j <= 24 && blen(t.a) == 24 && blen(t.b) == 24
+    {
+      bset(&mut t.a, j, cast[u8](j + 1));
+      j = j + 1;
+    }
+    swap8(&mut t, i);
+    j = 0;
+    while j < 8
+      invariant j <= 8 && i <= 16 && blen(t.a) == 24 && blen(t.b) == 24
+    {
+      if bget(t.b, i + 7 - j) != cast[u8](i + j + 1) { ok = false; }
+      if j != 0 && bget(t.a, i + j) != cast[u8](i + j + 1) { ok = false; }
+      j = j + 1;
+    }
+    if load_le32(t.a, i + 4) != load_be32(t.b, i) { ok = false; }
+    store_be32(&mut t.a, i, 16909060);
+    store_le32(&mut t.a, i + 4, 16909060);
+    if bget(t.a, i) != 1 || bget(t.a, i + 3) != 4 || bget(t.a, i + 4) != 4 || bget(t.a, i + 7) != 1 { ok = false; }
+    if load_le16(t.a, i) != 513 || load_be16(t.a, i + 4) != 1027 { ok = false; }
+    i = i + 1;
+  }
+  bset(&mut t.a, 3, 9);
+  chase(&mut t.a, 3);
+  if bget(t.a, 4) != 9 || bget(t.a, 5) != 12 || bget(t.a, 6) != 5 { ok = false; }
+  bfree(t.a);
+  bfree(t.b);
+  if ok { return 0; }
+  return 1;
+}
